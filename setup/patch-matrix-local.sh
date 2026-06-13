@@ -37,4 +37,37 @@ node -e '
   fs.writeFileSync(f, s.replace(a1, r1).replace(a2, r2));
   console.log("matrix.ts patched");
 '
+echo "PATCH: m.direct authoritative DM check (src/channels/matrix.ts)"
+node -e '
+  const fs = require("fs");
+  const f = "src/channels/matrix.ts";
+  let s = fs.readFileSync(f, "utf8");
+  if (s.includes("isRoomInMDirect")) { console.log("m.direct check already present"); process.exit(0); }
+  const helper =
+    "function isRoomInMDirect(client, roomID) {\n" +
+    "  try {\n" +
+    "    const ev = client?.getAccountData?.(\x27m.direct\x27);\n" +
+    "    const content = ev?.getContent?.();\n" +
+    "    if (!content || typeof content !== \x27object\x27) return null;\n" +
+    "    for (const rooms of Object.values(content)) {\n" +
+    "      if (Array.isArray(rooms) && rooms.includes(roomID)) return true;\n" +
+    "    }\n" +
+    "    return false;\n" +
+    "  } catch { return null; }\n" +
+    "}\n\n";
+  let anchor = s.includes("export function wrapWithDmResolution") ? "export function wrapWithDmResolution" : "const origChannelIdFromThreadId";
+  const idx = s.indexOf(anchor);
+  if (idx < 0) { console.error("m.direct: anchor function not found"); process.exit(1); }
+  const ls = s.lastIndexOf("\n", idx) + 1;
+  s = s.slice(0, ls) + helper + s.slice(ls);
+  const aIsdm = "      if (room.currentState?.getStateEvents?.(\x27m.room.name\x27, \x27\x27)) return false;\n      const members = room.getJoinedMemberCount();";
+  const rIsdm = "      if (room.currentState?.getStateEvents?.(\x27m.room.name\x27, \x27\x27)) return false;\n      const direct = isRoomInMDirect(client, roomID);\n      if (direct !== null) return direct;\n      const members = room.getJoinedMemberCount();";
+  const aCid = "      if (room.currentState?.getStateEvents?.(\x27m.room.name\x27, \x27\x27)) return origChannelIdFromThreadId(threadId);\n      if (room.getJoinedMemberCount() > 2) return origChannelIdFromThreadId(threadId);";
+  const rCid = "      if (room.currentState?.getStateEvents?.(\x27m.room.name\x27, \x27\x27)) return origChannelIdFromThreadId(threadId);\n      const direct = isRoomInMDirect(client, roomID);\n      if (direct === false) return origChannelIdFromThreadId(threadId);\n      if (room.getJoinedMemberCount() > 2) return origChannelIdFromThreadId(threadId);";
+  if (!s.includes(aIsdm) || !s.includes(aCid)) { console.error("m.direct: anchors not found — re-port"); process.exit(1); }
+  s = s.replace(aIsdm, rIsdm).replace(aCid, rCid);
+  fs.writeFileSync(f, s);
+  console.log("matrix.ts m.direct check applied");
+'
+
 echo "PATCH: done"

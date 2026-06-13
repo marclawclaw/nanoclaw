@@ -22,4 +22,11 @@ describe('local matrix patches', () => {
     );
     expect(dist).toContain('const useIndexedDB = hasIndexedDB() ? requestedIndexedDB : false;');
   });
+
+  it('matrix.ts uses m.direct as the authoritative DM check', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'matrix.ts'), 'utf8');
+    // helper defined once + consulted in both isDM and channelIdFromThreadId
+    expect(src.split('isRoomInMDirect').length - 1).toBeGreaterThanOrEqual(3);
+    expect(src).toContain("getAccountData?.('m.direct')");
+  });
 });

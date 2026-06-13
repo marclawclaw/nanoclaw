@@ -52,6 +52,27 @@ const ENV_KEYS = [
 function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): typeof adapter {
   const origPostMessage = adapter.postMessage.bind(adapter);
   const origStartTyping = adapter.startTyping.bind(adapter);
+  // Authoritative DM check: a room is a DM iff it appears in the bot's
+  // m.direct account data. This does not depend on m.room.name having synced
+  // into room.currentState (which races at dispatch time), so named space
+  // rooms with 2 members are reliably NOT treated as DMs. Returns:
+  //   true  = room is a known direct chat
+  //   false = room is explicitly NOT in m.direct
+  //   null  = m.direct unavailable; caller falls back to the heuristic.
+  function isRoomInMDirect(client: any, roomID: string): boolean | null {
+    try {
+      const ev = client?.getAccountData?.('m.direct');
+      const content = ev?.getContent?.();
+      if (!content || typeof content !== 'object') return null;
+      for (const rooms of Object.values(content)) {
+        if (Array.isArray(rooms) && rooms.includes(roomID)) return true;
+      }
+      return false;
+    } catch {
+      return null;
+    }
+  }
+
   const origChannelIdFromThreadId = adapter.channelIdFromThreadId.bind(adapter);
 
   // roomId → user handle, used to rewrite inbound channel IDs.
@@ -101,6 +122,8 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
       // only two members — keep room-based identity so each room maps to its
       // own messaging group. True Element DMs carry no m.room.name event.
       if (room.currentState?.getStateEvents?.('m.room.name', '')) return origChannelIdFromThreadId(threadId);
+      const direct = isRoomInMDirect(client, roomID);
+      if (direct === false) return origChannelIdFromThreadId(threadId);
       if (room.getJoinedMemberCount() > 2) return origChannelIdFromThreadId(threadId);
 
       const botId = (adapter as any).userID;
@@ -126,6 +149,8 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
       const room = client.getRoom(roomID);
       if (!room) return false;
       if (room.currentState?.getStateEvents?.('m.room.name', '')) return false;
+      const direct = isRoomInMDirect(client, roomID);
+      if (direct !== null) return direct;
       const members = room.getJoinedMemberCount();
       return members <= 2;
     } catch {
