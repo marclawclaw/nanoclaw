@@ -13,12 +13,18 @@
  *   MATRIX_RECOVERY_KEY         — enable E2EE cross-signing
  *   MATRIX_DEVICE_ID            — stable device ID across restarts
  */
+// Load a stable in-memory IndexedDB so matrix-sdk-crypto-wasm has a crypto
+// store on Node; matrix-idb-persist makes it durable across restarts.
+import 'fake-indexeddb/auto';
 import { createMatrixAdapter } from '@beeper/chat-adapter-matrix';
 
 import { log } from '../log.js';
 import { readEnvFile } from '../env.js';
 import { createChatSdkBridge } from './chat-sdk-bridge.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import { DATA_DIR } from '../config.js';
+import { persistCryptoStore, restoreCryptoStore } from './matrix-idb-persist.js';
+import path from 'path';
 
 const ENV_KEYS = [
   'MATRIX_BASE_URL',
@@ -49,6 +55,9 @@ const ENV_KEYS = [
  *
  * Both resolutions are cached for the process lifetime.
  */
+const MATRIX_CRYPTO_STORE_PATH = path.join(DATA_DIR, 'matrix-crypto-store');
+const CRYPTO_PERSIST_INTERVAL_MS = 60_000; // flush IndexedDB→sqlite every 60s
+
 function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): typeof adapter {
   const origPostMessage = adapter.postMessage.bind(adapter);
   const origStartTyping = adapter.startTyping.bind(adapter);
@@ -189,6 +198,8 @@ registerChannelAdapter('matrix', {
       process.env.MATRIX_INVITE_AUTOJOIN = 'true';
     }
 
+    // fake-indexeddb/auto (imported above) makes hasIndexedDB() true, so the
+    // adapter's initRustCrypto uses the (now-durable) IndexedDB crypto store.
     const matrixAdapter = wrapWithDmResolution(createMatrixAdapter());
     const bridge = createChatSdkBridge({ adapter: matrixAdapter, concurrency: 'concurrent', supportsThreads: false });
 
@@ -198,6 +209,11 @@ registerChannelAdapter('matrix', {
     // records match between init-first-agent and inbound routing.
     const origSetup = bridge.setup.bind(bridge);
     bridge.setup = async (hostConfig) => {
+      // Restore the persisted crypto store into IndexedDB BEFORE the adapter
+      // initialises (origSetup calls initRustCrypto, which reads IndexedDB).
+      await restoreCryptoStore(MATRIX_CRYPTO_STORE_PATH).catch((err) =>
+        log.warn('Matrix crypto restore failed (continuing)', { err }),
+      );
       const origOnInbound = hostConfig.onInbound.bind(hostConfig);
       await origSetup({
         ...hostConfig,
@@ -221,6 +237,14 @@ registerChannelAdapter('matrix', {
           if ((matrixAdapter as unknown as { liveSyncReady?: boolean }).liveSyncReady) {
             log.info('Matrix sync ready');
             clearInterval(check);
+            // Persist crypto state now and on a steady interval so uploaded
+            // one-time keys survive restarts (fixes the in-memory OTK loss).
+            void persistCryptoStore(MATRIX_CRYPTO_STORE_PATH).catch(() => {});
+            setInterval(() => {
+              void persistCryptoStore(MATRIX_CRYPTO_STORE_PATH).catch((err) =>
+                log.warn('Matrix crypto persist failed', { err }),
+              );
+            }, CRYPTO_PERSIST_INTERVAL_MS).unref?.();
             resolve();
           }
         }, 500);
