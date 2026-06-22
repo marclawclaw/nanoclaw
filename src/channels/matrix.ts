@@ -202,11 +202,111 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
     }
   };
 
+  // Guarantee that a message sent into an encrypted room is actually encrypted,
+  // and register the room's encryptor on demand when the SDK's cold-start state
+  // is missing it.
+  //
+  // Two restart-induced defects this closes (both observed on this device after
+  // a fresh-device password login with a restored rust crypto store):
+  //
+  //   A. "Cannot encrypt event in unconfigured room": rust-crypto's in-memory
+  //      roomEncryptors map is rebuilt each process ONLY by the sync loop
+  //      calling onCryptoEvent when it sees an m.room.encryption state event
+  //      forming the room's final state (sync.js). After a restart, an
+  //      incremental /sync does not re-deliver already-known state, the JS room
+  //      state stays minimally loaded (observed memberCount=1,
+  //      stateTypes=["m.room.member"], no m.room.encryption), so onCryptoEvent
+  //      never fires and encryptEvent throws — delivery retries 3× and gives up.
+  //
+  //   B. Plaintext sent into an encrypted room: the bot's LOCAL "is this room
+  //      encrypted?" signals are unreliable across restarts —
+  //      crypto.isEncryptionEnabledInRoom(roomId) and room.hasEncryptionStateEvent()
+  //      were both observed reading FALSE on a boot where the server's
+  //      /state/m.room.encryption clearly returns m.megolm.v1.aes-sha2. The SDK
+  //      then decides the room is unencrypted and sends an m.room.message in the
+  //      clear. That is a security regression, worse than failing to send.
+  //
+  // The only authoritative, restart-stable signal is the server's room state.
+  // So: fetch client.roomState(roomID) (the full /state endpoint, unaffected by
+  // lazy-loading) once per room and cache the verdict.
+  //   - Not encrypted server-side  -> allow the normal send.
+  //   - Encrypted server-side      -> drive the SDK's own registration path
+  //       (map the m.room.encryption event, load members, call
+  //       crypto.onCryptoEvent) to build the RoomEncryptor; then FAIL CLOSED —
+  //       if we cannot confirm an encryptor exists, THROW so delivery fails
+  //       loudly and retries instead of leaking plaintext.
+  //
+  // Not a reimplementation of encryption: it drives the SDK's existing
+  // machinery and otherwise refuses to send. Cached per room once configured.
+  const encryptorEnsured = new Set<string>();
+  // roomID -> server-confirmed encrypted? (undefined = not yet checked)
+  const serverEncryptedVerdict = new Map<string, boolean>();
+
+  async function isRoomEncryptedOnServer(client: any, roomID: string): Promise<boolean> {
+    const cached = serverEncryptedVerdict.get(roomID);
+    if (cached !== undefined) return cached;
+    const rawState: any[] = await client.roomState(roomID);
+    const rawEnc = rawState.find((e) => e?.type === 'm.room.encryption' && (e?.state_key ?? '') === '');
+    const encrypted = !!rawEnc?.content?.algorithm;
+    serverEncryptedVerdict.set(roomID, encrypted);
+    return encrypted;
+  }
+
+  // Throws if the room is encrypted but we cannot get an encryptor registered —
+  // the caller must NOT fall through to a plaintext send in that case.
+  async function ensureRoomEncryptionConfigured(threadId: string): Promise<void> {
+    let roomID: string;
+    try {
+      ({ roomID } = adapter.decodeThreadId(threadId));
+    } catch {
+      return;
+    }
+    if (!roomID.startsWith('!') || encryptorEnsured.has(roomID)) return;
+
+    const client = (adapter as any).client;
+    const crypto = client?.getCrypto?.();
+    const room = client?.getRoom?.(roomID);
+    if (!client || !crypto || !room || typeof crypto.onCryptoEvent !== 'function') return;
+
+    // Already configured (encryptor present) — nothing to do.
+    if (crypto.roomEncryptors?.[roomID]) {
+      encryptorEnsured.add(roomID);
+      return;
+    }
+
+    // Authoritative check: ask the server. Unencrypted rooms: no-op.
+    if (!(await isRoomEncryptedOnServer(client, roomID))) return;
+
+    // Encrypted server-side but no encryptor yet — register it from /state.
+    const rawState: any[] = await client.roomState(roomID);
+    const rawEnc = rawState.find((e) => e?.type === 'm.room.encryption' && (e?.state_key ?? '') === '');
+    if (!rawEnc) {
+      // Verdict said encrypted but the event vanished — refuse to risk plaintext.
+      throw new Error(`Matrix: encrypted room ${roomID} has no m.room.encryption in /state`);
+    }
+    const encEvent = client.getEventMapper()(rawEnc);
+
+    // Member list must be real before encrypt-targeting (lazy-load gave only 1).
+    await room.loadMembersIfNeeded?.().catch(() => {});
+
+    await crypto.onCryptoEvent(room, encEvent);
+
+    // FAIL CLOSED: only proceed if the encryptor is actually registered now.
+    if (!crypto.roomEncryptors?.[roomID]) {
+      throw new Error(`Matrix: failed to register encryptor for encrypted room ${roomID}`);
+    }
+    encryptorEnsured.add(roomID);
+    log.info('Matrix: registered room encryptor on demand (cold-start gap)', { roomID });
+  }
+
   adapter.postMessage = async (
     threadId: string,
     ...args: Parameters<typeof origPostMessage> extends [string, ...infer R] ? R : never
   ) => {
     const resolvedTid = await resolveThreadId(threadId);
+    // If this throws (encrypted room we couldn't configure), we deliberately do
+    // NOT send — delivery fails loudly and retries, never leaking plaintext.
+    await ensureRoomEncryptionConfigured(resolvedTid);
     return origPostMessage(resolvedTid, ...args);
   };
 
