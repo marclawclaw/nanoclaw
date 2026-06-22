@@ -1693,7 +1693,7 @@ snapshots:
     dependencies:
       '@chat-adapter/state-memory': 4.30.0
       '@chat-adapter/state-redis': 4.30.0
-      chat: 4.26.0
+      chat: 4.29.0
       marked: 15.0.12
       matrix-js-sdk: 41.7.0
       node-html-parser: 7.1.0

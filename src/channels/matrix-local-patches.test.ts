@@ -30,6 +30,14 @@ describe('local matrix patches', () => {
     expect(src).toContain("getAccountData?.('m.direct')");
   });
 
+  it('matrix.ts treats registered group rooms as non-DM (restart-race fix)', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'matrix.ts'), 'utf8');
+    // helper defined once + consulted in both isDM and channelIdFromThreadId
+    expect(src.split('isRegisteredGroupRoom').length - 1).toBeGreaterThanOrEqual(3);
+    // the authoritative check reads messaging_groups (is_group=1), not sync state
+    expect(src).toContain('is_group = 1');
+  });
+
   it('matrix.ts wires durable (sqlite-backed) crypto persistence', () => {
     const src = fs.readFileSync(path.join(__dirname, 'matrix.ts'), 'utf8');
     // fake-indexeddb gives the Rust crypto store an IndexedDB on Node;

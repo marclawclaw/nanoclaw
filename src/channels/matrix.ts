@@ -23,6 +23,7 @@ import { readEnvFile } from '../env.js';
 import { createChatSdkBridge } from './chat-sdk-bridge.js';
 import { registerChannelAdapter } from './channel-registry.js';
 import { DATA_DIR } from '../config.js';
+import { getDb } from '../db/connection.js';
 import { persistCryptoStore, restoreCryptoStore } from './matrix-idb-persist.js';
 import path from 'path';
 
@@ -84,6 +85,35 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
 
   const origChannelIdFromThreadId = adapter.channelIdFromThreadId.bind(adapter);
 
+  // Authoritative non-DM check: a Matrix room registered in messaging_groups
+  // with is_group=1 is a known group room and must NEVER be treated as a DM,
+  // regardless of sync timing. This closes the restart race where a named
+  // room's m.room.name state hasn't yet synced into room.currentState at
+  // dispatch time (and m.direct is unavailable), which otherwise collapsed a
+  // 2-member named room into the "<=2 members => DM" heuristic and misrouted
+  // replies to the user's 1:1 DM. messaging_groups stores the platform_id as
+  // "matrix:" + encodeURIComponent(roomID). Cached for the process lifetime.
+  const registeredGroupRoomCache = new Map<string, boolean>();
+  function isRegisteredGroupRoom(roomID: string): boolean {
+    const cached = registeredGroupRoomCache.get(roomID);
+    if (cached !== undefined) return cached;
+    let result = false;
+    try {
+      const platformId = `matrix:${encodeURIComponent(roomID)}`;
+      const row = getDb()
+        .prepare(
+          `SELECT 1 FROM messaging_groups WHERE channel_type = 'matrix' AND is_group = 1 AND platform_id = ? LIMIT 1`,
+        )
+        .get(platformId);
+      result = row !== undefined;
+    } catch {
+      // DB unavailable (e.g. early startup) — fall through to heuristics.
+      return false;
+    }
+    registeredGroupRoomCache.set(roomID, result);
+    return result;
+  }
+
   // roomId → user handle, used to rewrite inbound channel IDs.
   const roomToUserCache = new Map<string, string>();
 
@@ -120,6 +150,9 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
       const { roomID } = adapter.decodeThreadId(threadId);
       if (!roomID.startsWith('!')) return origChannelIdFromThreadId(threadId);
 
+      // Registered group rooms keep their room-based identity, always.
+      if (isRegisteredGroupRoom(roomID)) return origChannelIdFromThreadId(threadId);
+
       const cached = roomToUserCache.get(roomID);
       if (cached) return `matrix:${cached}`;
 
@@ -153,6 +186,8 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
   (adapter as any).isDM = (threadId: string): boolean => {
     try {
       const { roomID } = adapter.decodeThreadId(threadId);
+      // Registered group rooms are never DMs, regardless of sync timing.
+      if (isRegisteredGroupRoom(roomID)) return false;
       const client = (adapter as any).client;
       if (!client) return false;
       const room = client.getRoom(roomID);
