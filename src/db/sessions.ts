@@ -181,6 +181,32 @@ export function getPendingApproval(approvalId: string): PendingApproval | undefi
     | undefined;
 }
 
+/**
+ * Record the platform message id of a delivered approval card. Lets a channel
+ * that lacks interactive buttons (e.g. Matrix) resolve the approval from a
+ * reaction on the card — see getPendingApprovalByPlatformMessageId.
+ */
+export function setApprovalPlatformMessageId(approvalId: string, channelType: string, platformMessageId: string): void {
+  getDb()
+    .prepare('UPDATE pending_approvals SET channel_type = ?, platform_message_id = ? WHERE approval_id = ?')
+    .run(channelType, platformMessageId, approvalId);
+}
+
+/**
+ * Reverse-lookup a pending approval by the platform message id of its delivered
+ * card. Used by the reaction-fallback path on button-less channels: a reaction
+ * carries the reacted-to message id, which we map back to the approval row.
+ * Scoped by channel_type so message ids never collide across platforms.
+ */
+export function getPendingApprovalByPlatformMessageId(
+  channelType: string,
+  platformMessageId: string,
+): PendingApproval | undefined {
+  return getDb()
+    .prepare('SELECT * FROM pending_approvals WHERE channel_type = ? AND platform_message_id = ?')
+    .get(channelType, platformMessageId) as PendingApproval | undefined;
+}
+
 export function updatePendingApprovalStatus(approvalId: string, status: PendingApproval['status']): void {
   getDb().prepare('UPDATE pending_approvals SET status = ? WHERE approval_id = ?').run(status, approvalId);
 }
