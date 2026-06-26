@@ -23,6 +23,7 @@ grep -q '"@beeper/chat-adapter-matrix"' package.json || needs_install=true
 [[ -d node_modules/@beeper/chat-adapter-matrix ]] || needs_install=true
 
 if ! $needs_install; then
+  bash "$PROJECT_ROOT/setup/patch-matrix-local.sh"
   echo "STATUS: already-installed"
   echo "=== END ==="
   exit 0
@@ -60,3 +61,5 @@ pnpm run build
 
 echo "STATUS: installed"
 echo "=== END ==="
+
+bash "$PROJECT_ROOT/setup/patch-matrix-local.sh"

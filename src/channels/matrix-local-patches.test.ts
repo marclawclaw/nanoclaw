@@ -1,0 +1,72 @@
+import fs from 'fs';
+import path from 'path';
+import { describe, it, expect } from 'vitest';
+
+// Guards the two local fork patches applied by setup/patch-matrix-local.sh.
+// If these fail, a pnpm install or channels-branch re-copy reverted them —
+// re-run: bash setup/patch-matrix-local.sh
+describe('local matrix patches', () => {
+  it('matrix.ts keeps named 2-member rooms out of DM collapse', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'matrix.ts'), 'utf8');
+    const hits = src.split("getStateEvents?.('m.room.name'").length - 1;
+    expect(hits).toBeGreaterThanOrEqual(2);
+  });
+
+  it('adapter dist falls back to non-indexedDB crypto store in Node', () => {
+    const root = path.join(__dirname, '../../node_modules/.pnpm');
+    const dir = fs.readdirSync(root).find((d) => d.startsWith('@beeper+chat-adapter-matrix@'));
+    expect(dir).toBeTruthy();
+    const dist = fs.readFileSync(
+      path.join(root, dir!, 'node_modules/@beeper/chat-adapter-matrix/dist/index.js'),
+      'utf8',
+    );
+    expect(dist).toContain('const useIndexedDB = hasIndexedDB() ? requestedIndexedDB : false;');
+  });
+
+  it('matrix.ts uses m.direct as the authoritative DM check', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'matrix.ts'), 'utf8');
+    // helper defined once + consulted in both isDM and channelIdFromThreadId
+    expect(src.split('isRoomInMDirect').length - 1).toBeGreaterThanOrEqual(3);
+    expect(src).toContain("getAccountData?.('m.direct')");
+  });
+
+  it('matrix.ts treats registered group rooms as non-DM (restart-race fix)', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'matrix.ts'), 'utf8');
+    // helper defined once + consulted in both isDM and channelIdFromThreadId
+    expect(src.split('isRegisteredGroupRoom').length - 1).toBeGreaterThanOrEqual(3);
+    // the authoritative check reads messaging_groups (is_group=1), not sync state
+    expect(src).toContain('is_group = 1');
+  });
+
+  it('matrix.ts registers a room encryptor on demand and fails closed (cold-start gap)', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'matrix.ts'), 'utf8');
+    // postMessage ensures encryption is configured before delivering, so a
+    // restored-crypto-store cold start can't leave a group room "unconfigured".
+    expect(src).toContain('ensureRoomEncryptionConfigured');
+    // it triggers the SDK's own registration callback, not a reimplementation.
+    expect(src).toContain('onCryptoEvent');
+    // the encrypted? decision is the authoritative server /state, not the flaky
+    // local crypto/room signals (which read false after a restart).
+    expect(src).toContain('client.roomState');
+    expect(src).toContain('isRoomEncryptedOnServer');
+    // fail closed: never fall through to a plaintext send in an encrypted room.
+    expect(src).toContain('failed to register encryptor for encrypted room');
+  });
+
+  it('matrix.ts wires durable (sqlite-backed) crypto persistence', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'matrix.ts'), 'utf8');
+    // fake-indexeddb gives the Rust crypto store an IndexedDB on Node;
+    // matrix-idb-persist makes it durable across restarts (fixes OTK loss).
+    expect(src).toContain("import 'fake-indexeddb/auto';");
+    expect(src).toContain('restoreCryptoStore('); // load before initRustCrypto
+    expect(src).toContain('persistCryptoStore('); // flush on a timer
+    // the self-heal that targeted the wrong signal is gone
+    expect(src).not.toContain('otkSelfHeal');
+  });
+
+  it('matrix-idb-persist exports restore/persist', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'matrix-idb-persist.ts'), 'utf8');
+    expect(src).toContain('export async function persistCryptoStore');
+    expect(src).toContain('export async function restoreCryptoStore');
+  });
+});
