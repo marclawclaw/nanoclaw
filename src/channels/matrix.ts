@@ -506,11 +506,12 @@ function startApprovalReactionPoll(
           const evId = typeof ev.getId === 'function' ? ev.getId() : undefined;
           if (!evId || handled.has(evId)) continue;
           const sender = typeof ev.getSender === 'function' ? ev.getSender() : undefined;
+          const key = ev.getContent?.()?.['m.relates_to']?.key;
+          log.info('Approval reaction poll: reaction', { sender, botId, key });
           if (!sender || sender === botId) {
             handled.add(evId);
             continue;
           }
-          const key = ev.getContent?.()?.['m.relates_to']?.key;
           const decision = approvalReactionDecision(undefined, key);
           if (!decision) {
             handled.add(evId);
