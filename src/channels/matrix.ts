@@ -25,7 +25,7 @@ import { registerChannelAdapter } from './channel-registry.js';
 import { DATA_DIR } from '../config.js';
 import { getDb } from '../db/connection.js';
 import { persistCryptoStore, restoreCryptoStore } from './matrix-idb-persist.js';
-import { getRememberedDmRoom, rememberDmRoom } from './matrix-dm-rooms.js';
+import { getRememberedDmRoom, getHandleForDmRoom, rememberDmRoom } from './matrix-dm-rooms.js';
 import { decryptMatrixAttachment, encryptedFileInfo } from './matrix-attachments.js';
 import path from 'path';
 
@@ -195,6 +195,18 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
         return `matrix:${cached}`;
       }
 
+      // Persisted DM room? Survives restarts: a room we've previously learned as
+      // a user's DM stays a DM even when the in-memory cache is cold and the
+      // live heuristics below are inconclusive (empty m.direct / unsynced
+      // state). Without this, a known DM room can be misclassified as a group on
+      // the first message after a restart and auto-registered as is_group=1,
+      // which then permanently locks it out of the DM path.
+      const persistedHandle = getHandleForDmRoom(roomID);
+      if (persistedHandle) {
+        learnDmRoom(roomID, persistedHandle);
+        return `matrix:${persistedHandle}`;
+      }
+
       // Not cached — check if this is a DM by membership count
       const client = (adapter as any).client;
       const room = client?.getRoom(roomID);
@@ -229,6 +241,10 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
       const { roomID } = adapter.decodeThreadId(threadId);
       // Registered group rooms are never DMs, regardless of sync timing.
       if (isRegisteredGroupRoom(roomID)) return false;
+      // A room we've previously learned as a user's DM stays a DM even at cold
+      // start (empty m.direct / unsynced state) — so the message dispatches as a
+      // DM (isGroup=false) and isn't auto-registered as a group room.
+      if (getHandleForDmRoom(roomID)) return true;
       const client = (adapter as any).client;
       if (!client) return false;
       const room = client.getRoom(roomID);

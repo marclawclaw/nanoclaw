@@ -80,8 +80,17 @@ describe('local matrix patches', () => {
     const src = fs.readFileSync(path.join(__dirname, 'matrix-dm-rooms.ts'), 'utf8');
     expect(src).toContain('export function rememberDmRoom');
     expect(src).toContain('export function getRememberedDmRoom');
+    expect(src).toContain('export function getHandleForDmRoom');
     // channel-local table, created lazily — no core migration
     expect(src).toContain('CREATE TABLE IF NOT EXISTS matrix_dm_rooms');
+  });
+
+  it('matrix.ts recognises a persisted DM room at cold start (anti-mis-registration)', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'matrix.ts'), 'utf8');
+    // both classifiers (channelIdFromThreadId + isDM) consult the persisted DM
+    // map so a known DM room isn't misclassified as a group and auto-registered
+    // as is_group=1 on the first message after a restart.
+    expect(src.split('getHandleForDmRoom').length - 1).toBeGreaterThanOrEqual(2);
   });
 
   it('matrix.ts surfaces + decrypts encrypted attachments', () => {

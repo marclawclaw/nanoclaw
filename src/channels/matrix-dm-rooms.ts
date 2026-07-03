@@ -69,3 +69,22 @@ export function getRememberedDmRoom(userHandle: string): string | undefined {
     return undefined;
   }
 }
+
+/**
+ * Reverse lookup: the user handle whose DM room is `roomID`, or undefined if
+ * this room isn't a known DM room. Lets inbound classification recognise a
+ * known DM room as a DM even at cold start (empty m.direct / unsynced state),
+ * so it isn't misclassified as a group and mis-registered.
+ */
+export function getHandleForDmRoom(roomID: string): string | undefined {
+  try {
+    ensureTable();
+    const row = getDb().prepare('SELECT user_handle FROM matrix_dm_rooms WHERE room_id = ?').get(roomID) as
+      | { user_handle: string }
+      | undefined;
+    return row?.user_handle;
+  } catch (err) {
+    log.warn('Matrix: failed to reverse-lookup DM room', { roomID, err });
+    return undefined;
+  }
+}
