@@ -25,6 +25,7 @@ import { registerChannelAdapter } from './channel-registry.js';
 import { DATA_DIR } from '../config.js';
 import { getDb } from '../db/connection.js';
 import { persistCryptoStore, restoreCryptoStore } from './matrix-idb-persist.js';
+import { getRememberedDmRoom, rememberDmRoom } from './matrix-dm-rooms.js';
 import path from 'path';
 
 const ENV_KEYS = [
@@ -116,6 +117,20 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
 
   // roomId → user handle, used to rewrite inbound channel IDs.
   const roomToUserCache = new Map<string, string>();
+  // handle → roomId, the reverse: the room a user last DM'd us from, used to
+  // route outbound replies back into that same (E2EE) room instead of letting
+  // openDM pick an arbitrary one. Mirrored to matrix_dm_rooms so it survives a
+  // restart (a restart otherwise empties the cache and the first reply before
+  // the next inbound would openDM the wrong room again).
+  const userToRoomCache = new Map<string, string>();
+
+  // Record both directions when we learn that `roomID` is `userHandle`'s DM
+  // room. Persist the reverse mapping so outbound survives restarts.
+  function learnDmRoom(roomID: string, userHandle: string): void {
+    roomToUserCache.set(roomID, userHandle);
+    userToRoomCache.set(userHandle, roomID);
+    rememberDmRoom(userHandle, roomID, new Date().toISOString());
+  }
 
   function isUserHandle(threadId: string): boolean {
     try {
@@ -130,12 +145,32 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
     if (!isUserHandle(threadId)) return threadId;
 
     const userHandle = threadId.startsWith('matrix:') ? threadId.slice('matrix:'.length) : threadId;
-    log.info('Matrix: resolving DM room for user handle', { userHandle });
+
+    // Prefer the room this user last DM'd us from (in-memory, then persisted).
+    // This is the room they actually wrote in — replying there keeps the
+    // conversation in the same (E2EE) room. openDM is only a fallback for a
+    // user we have never received a DM from, because on a bot with empty
+    // m.direct it resolves to an arbitrary, often fresh/unencrypted room.
+    const remembered = userToRoomCache.get(userHandle) ?? getRememberedDmRoom(userHandle);
+    if (remembered) {
+      userToRoomCache.set(userHandle, remembered);
+      roomToUserCache.set(remembered, userHandle);
+      log.info('Matrix: reusing known DM room for user handle', { userHandle, roomID: remembered });
+      // Room IDs contain ":" so they must be encoded via the adapter, not
+      // interpolated raw (encodeThreadId URI-encodes the roomID).
+      return adapter.encodeThreadId({ roomID: remembered });
+    }
+
+    log.info('Matrix: resolving DM room for user handle via openDM', { userHandle });
     const resolved = await adapter.openDM(userHandle);
 
     try {
       const { roomID } = adapter.decodeThreadId(resolved);
+      // Do NOT persist the openDM result as authoritative: it may be the wrong
+      // room. Only seed the in-memory reverse cache so repeated sends in this
+      // process are consistent; the next genuine inbound will correct it.
       roomToUserCache.set(roomID, userHandle);
+      userToRoomCache.set(userHandle, roomID);
     } catch {
       // decode failure is non-fatal — outbound still works
     }
@@ -154,7 +189,10 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
       if (isRegisteredGroupRoom(roomID)) return origChannelIdFromThreadId(threadId);
 
       const cached = roomToUserCache.get(roomID);
-      if (cached) return `matrix:${cached}`;
+      if (cached) {
+        userToRoomCache.set(cached, roomID);
+        return `matrix:${cached}`;
+      }
 
       // Not cached — check if this is a DM by membership count
       const client = (adapter as any).client;
@@ -172,7 +210,9 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
       const otherMember = room.getJoinedMembers().find((m: { userId: string }) => m.userId !== botId);
       if (!otherMember) return origChannelIdFromThreadId(threadId);
 
-      roomToUserCache.set(roomID, otherMember.userId);
+      // Genuine inbound DM: learn (and persist) that this user's DM room is
+      // `roomID`, so outbound replies go back to this same room.
+      learnDmRoom(roomID, otherMember.userId);
       return `matrix:${otherMember.userId}`;
     } catch {
       return origChannelIdFromThreadId(threadId);
