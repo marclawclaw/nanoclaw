@@ -29,7 +29,18 @@ function killProcessTree(proc: ChildProcess): void {
   }
 }
 
-function spawnOpencodeServer(config: Record<string, unknown>, timeoutMs = 10_000): Promise<{ url: string; proc: ChildProcess }> {
+// Startup budget for `opencode serve`. The default is generous because the
+// server can be slow to print "listening": on low-power hosts (e.g. a
+// Raspberry Pi) a warm start is ~6s, and OpenCode runs a one-time SQLite
+// migration on a fresh XDG data dir that it warns "may take a few minutes".
+// A tight 10s budget timed out before the server was ready. Overridable via
+// OPENCODE_SERVER_START_TIMEOUT_MS for even slower hardware.
+const DEFAULT_OPENCODE_START_TIMEOUT_MS = Number(process.env.OPENCODE_SERVER_START_TIMEOUT_MS) || 60_000;
+
+function spawnOpencodeServer(
+  config: Record<string, unknown>,
+  timeoutMs = DEFAULT_OPENCODE_START_TIMEOUT_MS,
+): Promise<{ url: string; proc: ChildProcess }> {
   return new Promise((resolve, reject) => {
     const hostname = '127.0.0.1';
     const port = 4096;
