@@ -70,6 +70,18 @@ export function getRememberedDmRoom(userHandle: string): string | undefined {
   }
 }
 
+/** Every known DM room id (deduped). Used to probe for approval-card reactions. */
+export function getAllDmRoomIds(): string[] {
+  try {
+    ensureTable();
+    const rows = getDb().prepare('SELECT DISTINCT room_id FROM matrix_dm_rooms').all() as { room_id: string }[];
+    return rows.map((r) => r.room_id);
+  } catch (err) {
+    log.warn('Matrix: failed to list DM rooms', { err });
+    return [];
+  }
+}
+
 /**
  * Reverse lookup: the user handle whose DM room is `roomID`, or undefined if
  * this room isn't a known DM room. Lets inbound classification recognise a

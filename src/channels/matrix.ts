@@ -25,7 +25,7 @@ import { registerChannelAdapter } from './channel-registry.js';
 import { DATA_DIR } from '../config.js';
 import { getDb } from '../db/connection.js';
 import { persistCryptoStore, restoreCryptoStore } from './matrix-idb-persist.js';
-import { getRememberedDmRoom, getHandleForDmRoom, rememberDmRoom } from './matrix-dm-rooms.js';
+import { getRememberedDmRoom, getHandleForDmRoom, getAllDmRoomIds, rememberDmRoom } from './matrix-dm-rooms.js';
 import { decryptMatrixAttachment, encryptedFileInfo } from './matrix-attachments.js';
 import { getPendingApprovalsWithMessageId } from '../db/sessions.js';
 import { approvalReactionDecision } from './chat-sdk-bridge.js';
@@ -461,29 +461,17 @@ function startApprovalReactionPoll(
   // Cache the resolved room per card message id so we don't rescan every tick.
   const roomForEvent = new Map<string, string>();
 
-  function findRoomForEvent(platformId: string | undefined, messageId: string): string | undefined {
-    const cached = roomForEvent.get(messageId);
-    if (cached) return cached;
-    // Prefer the DM room of the stored approver handle (when present).
+  // Candidate rooms to probe for a card's reactions, best-first: the stored
+  // approver handle's DM room, then every known DM room. We probe with the
+  // server-side relations API (works for events not in the local timeline),
+  // rather than findEventById (which misses old/unloaded card events).
+  function candidateRooms(platformId: string | undefined): string[] {
+    const rooms: string[] = [];
     const handle = platformId?.startsWith('matrix:') ? platformId.slice('matrix:'.length) : platformId;
     const viaHandle = handle ? getRememberedDmRoom(handle) : undefined;
-    if (viaHandle) {
-      roomForEvent.set(messageId, viaHandle);
-      return viaHandle;
-    }
-    // Otherwise find the joined room whose timeline actually holds the event.
-    try {
-      const rooms = typeof client.getRooms === 'function' ? client.getRooms() : [];
-      for (const room of rooms) {
-        if (room?.findEventById?.(messageId)) {
-          roomForEvent.set(messageId, room.roomId);
-          return room.roomId;
-        }
-      }
-    } catch {
-      // ignore — retried next tick
-    }
-    return undefined;
+    if (viaHandle) rooms.push(viaHandle);
+    for (const r of getAllDmRoomIds()) if (!rooms.includes(r)) rooms.push(r);
+    return rooms;
   }
 
   async function poll(): Promise<void> {
@@ -496,23 +484,23 @@ function startApprovalReactionPoll(
     for (const appr of approvals) {
       const messageId = appr.platform_message_id;
       if (!messageId) continue;
-      // Resolve the room the card was delivered to. The approval's platform_id
-      // is often null (delivery stores only the message id), so we locate the
-      // room that actually contains the card event: try the stored handle's DM
-      // room first, then scan the bot's joined rooms for one holding the event.
-      const roomID = findRoomForEvent(appr.platform_id ?? undefined, messageId);
-      if (!roomID) {
-        log.info('Approval reaction poll: no room for card', { messageId, platformId: appr.platform_id });
-        continue;
-      }
-      try {
-        const res: any = await client.relations(roomID, messageId, 'm.annotation', 'm.reaction');
-        log.info('Approval reaction poll: relations fetched', {
-          roomID,
-          messageId,
-          count: (res?.events ?? []).length,
-        });
-        for (const ev of res?.events ?? []) {
+      // The approval's platform_id is often null (delivery stores only the card
+      // message id), so probe each candidate DM room's reactions via the
+      // server-side relations API until one returns the card's reactions.
+      const rooms = roomForEvent.has(messageId)
+        ? [roomForEvent.get(messageId)!]
+        : candidateRooms(appr.platform_id ?? undefined);
+      for (const roomID of rooms) {
+        let events: any[];
+        try {
+          const res: any = await client.relations(roomID, messageId, 'm.annotation', 'm.reaction');
+          events = res?.events ?? [];
+        } catch {
+          continue; // wrong room / not found — try the next candidate
+        }
+        if (events.length === 0) continue;
+        roomForEvent.set(messageId, roomID); // lock in the room for this card
+        for (const ev of events) {
           const evId = typeof ev.getId === 'function' ? ev.getId() : undefined;
           if (!evId || handled.has(evId)) continue;
           const sender = typeof ev.getSender === 'function' ? ev.getSender() : undefined;
@@ -534,8 +522,7 @@ function startApprovalReactionPoll(
           });
           onAction(appr.approval_id, decision, `matrix:${sender}`);
         }
-      } catch (err) {
-        log.debug?.('Matrix approval reaction poll: relations fetch failed', { roomID, messageId, err });
+        break; // found the card's room; done with this approval
       }
     }
   }
