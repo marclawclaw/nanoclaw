@@ -501,9 +501,17 @@ function startApprovalReactionPoll(
       // room that actually contains the card event: try the stored handle's DM
       // room first, then scan the bot's joined rooms for one holding the event.
       const roomID = findRoomForEvent(appr.platform_id ?? undefined, messageId);
-      if (!roomID) continue;
+      if (!roomID) {
+        log.info('Approval reaction poll: no room for card', { messageId, platformId: appr.platform_id });
+        continue;
+      }
       try {
         const res: any = await client.relations(roomID, messageId, 'm.annotation', 'm.reaction');
+        log.info('Approval reaction poll: relations fetched', {
+          roomID,
+          messageId,
+          count: (res?.events ?? []).length,
+        });
         for (const ev of res?.events ?? []) {
           const evId = typeof ev.getId === 'function' ? ev.getId() : undefined;
           if (!evId || handled.has(evId)) continue;
