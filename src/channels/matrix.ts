@@ -458,6 +458,33 @@ function startApprovalReactionPoll(
   const botId: string | undefined = (adapter as any).userID;
   // Reaction event ids already dispatched, so we act once per reaction.
   const handled = new Set<string>();
+  // Cache the resolved room per card message id so we don't rescan every tick.
+  const roomForEvent = new Map<string, string>();
+
+  function findRoomForEvent(platformId: string | undefined, messageId: string): string | undefined {
+    const cached = roomForEvent.get(messageId);
+    if (cached) return cached;
+    // Prefer the DM room of the stored approver handle (when present).
+    const handle = platformId?.startsWith('matrix:') ? platformId.slice('matrix:'.length) : platformId;
+    const viaHandle = handle ? getRememberedDmRoom(handle) : undefined;
+    if (viaHandle) {
+      roomForEvent.set(messageId, viaHandle);
+      return viaHandle;
+    }
+    // Otherwise find the joined room whose timeline actually holds the event.
+    try {
+      const rooms = typeof client.getRooms === 'function' ? client.getRooms() : [];
+      for (const room of rooms) {
+        if (room?.findEventById?.(messageId)) {
+          roomForEvent.set(messageId, room.roomId);
+          return room.roomId;
+        }
+      }
+    } catch {
+      // ignore — retried next tick
+    }
+    return undefined;
+  }
 
   async function poll(): Promise<void> {
     let approvals: ReturnType<typeof getPendingApprovalsWithMessageId>;
@@ -469,12 +496,11 @@ function startApprovalReactionPoll(
     for (const appr of approvals) {
       const messageId = appr.platform_message_id;
       if (!messageId) continue;
-      // Resolve the room the card was delivered to. platform_id is the handle
-      // (matrix:@user); the card room is that user's DM room (Feature D map).
-      const handle = appr.platform_id?.startsWith('matrix:')
-        ? appr.platform_id.slice('matrix:'.length)
-        : (appr.platform_id ?? undefined);
-      const roomID = handle ? getRememberedDmRoom(handle) : undefined;
+      // Resolve the room the card was delivered to. The approval's platform_id
+      // is often null (delivery stores only the message id), so we locate the
+      // room that actually contains the card event: try the stored handle's DM
+      // room first, then scan the bot's joined rooms for one holding the event.
+      const roomID = findRoomForEvent(appr.platform_id ?? undefined, messageId);
       if (!roomID) continue;
       try {
         const res: any = await client.relations(roomID, messageId, 'm.annotation', 'm.reaction');
