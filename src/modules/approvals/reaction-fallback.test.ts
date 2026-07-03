@@ -20,6 +20,7 @@ import {
   createPendingApproval,
   setApprovalPlatformMessageId,
   getPendingApprovalByPlatformMessageId,
+  getPendingApprovalsWithMessageId,
 } from '../../db/sessions.js';
 import { approvalReactionDecision } from '../../channels/chat-sdk-bridge.js';
 
@@ -89,5 +90,18 @@ describe('approval card message-id reverse lookup', () => {
 
   it('returns undefined for a message id with no approval', () => {
     expect(getPendingApprovalByPlatformMessageId('matrix', 'no-such-event')).toBeUndefined();
+  });
+
+  it('lists pending approvals with a delivered card id (poll source)', () => {
+    // no card id yet → not listed (nothing to poll a reaction on)
+    expect(getPendingApprovalsWithMessageId('matrix')).toHaveLength(0);
+
+    setApprovalPlatformMessageId('appr-react-1', 'matrix', '$card-1:matrix.org');
+    const listed = getPendingApprovalsWithMessageId('matrix');
+    expect(listed.map((a) => a.approval_id)).toEqual(['appr-react-1']);
+    expect(listed[0].platform_message_id).toBe('$card-1:matrix.org');
+
+    // scoped by channel type
+    expect(getPendingApprovalsWithMessageId('telegram')).toHaveLength(0);
   });
 });

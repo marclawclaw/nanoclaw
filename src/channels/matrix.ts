@@ -27,6 +27,8 @@ import { getDb } from '../db/connection.js';
 import { persistCryptoStore, restoreCryptoStore } from './matrix-idb-persist.js';
 import { getRememberedDmRoom, getHandleForDmRoom, rememberDmRoom } from './matrix-dm-rooms.js';
 import { decryptMatrixAttachment, encryptedFileInfo } from './matrix-attachments.js';
+import { getPendingApprovalsWithMessageId } from '../db/sessions.js';
+import { approvalReactionDecision } from './chat-sdk-bridge.js';
 import path from 'path';
 
 const ENV_KEYS = [
@@ -427,6 +429,88 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
   return adapter;
 }
 
+/**
+ * Reaction-approval poll (Matrix only).
+ *
+ * Feature C lets an admin resolve an approval by reacting ✅/❌ on the card,
+ * because Matrix has no interactive buttons. The generic path (chat.onReaction
+ * in the bridge) relies on the adapter emitting a reaction from the sync
+ * timeline — but matrix-js-sdk does NOT reliably surface a `RoomEvent.Timeline`
+ * event for a reaction to an ENCRYPTED message (reactions to encrypted events
+ * arrive as bundled relations/aggregations, not standalone timeline events), so
+ * onReaction never fires in E2EE DMs and the approval sits unresolved.
+ *
+ * This poll closes that gap authoritatively: for each pending approval that has
+ * a delivered card message id, ask the server for the card's reaction relations
+ * (client.relations → m.annotation / m.reaction) and drive the same onAction a
+ * button click / onReaction would. Independent of the timeline callback quirk.
+ * Authorization (is the reactor an admin) is enforced downstream in onAction's
+ * approvals handler, exactly as for the button/onReaction paths.
+ */
+const REACTION_POLL_INTERVAL_MS = 4_000;
+
+function startApprovalReactionPoll(
+  adapter: ReturnType<typeof createMatrixAdapter>,
+  onAction: (approvalId: string, decision: string, userId: string) => void,
+): void {
+  const client = (adapter as any).client;
+  if (!client || typeof client.relations !== 'function') return;
+  const botId: string | undefined = (adapter as any).userID;
+  // Reaction event ids already dispatched, so we act once per reaction.
+  const handled = new Set<string>();
+
+  async function poll(): Promise<void> {
+    let approvals: ReturnType<typeof getPendingApprovalsWithMessageId>;
+    try {
+      approvals = getPendingApprovalsWithMessageId('matrix');
+    } catch {
+      return;
+    }
+    for (const appr of approvals) {
+      const messageId = appr.platform_message_id;
+      if (!messageId) continue;
+      // Resolve the room the card was delivered to. platform_id is the handle
+      // (matrix:@user); the card room is that user's DM room (Feature D map).
+      const handle = appr.platform_id?.startsWith('matrix:')
+        ? appr.platform_id.slice('matrix:'.length)
+        : (appr.platform_id ?? undefined);
+      const roomID = handle ? getRememberedDmRoom(handle) : undefined;
+      if (!roomID) continue;
+      try {
+        const res: any = await client.relations(roomID, messageId, 'm.annotation', 'm.reaction');
+        for (const ev of res?.events ?? []) {
+          const evId = typeof ev.getId === 'function' ? ev.getId() : undefined;
+          if (!evId || handled.has(evId)) continue;
+          const sender = typeof ev.getSender === 'function' ? ev.getSender() : undefined;
+          if (!sender || sender === botId) {
+            handled.add(evId);
+            continue;
+          }
+          const key = ev.getContent?.()?.['m.relates_to']?.key;
+          const decision = approvalReactionDecision(undefined, key);
+          if (!decision) {
+            handled.add(evId);
+            continue;
+          }
+          handled.add(evId);
+          log.info('Approval reaction received (poll)', {
+            approvalId: appr.approval_id,
+            decision,
+            channelType: 'matrix',
+          });
+          onAction(appr.approval_id, decision, `matrix:${sender}`);
+        }
+      } catch (err) {
+        log.debug?.('Matrix approval reaction poll: relations fetch failed', { roomID, messageId, err });
+      }
+    }
+  }
+
+  const timer = setInterval(() => void poll().catch(() => {}), REACTION_POLL_INTERVAL_MS);
+  timer.unref?.();
+  log.info('Matrix approval reaction poll started', { intervalMs: REACTION_POLL_INTERVAL_MS });
+}
+
 registerChannelAdapter('matrix', {
   factory: () => {
     const env = readEnvFile([...ENV_KEYS]);
@@ -489,6 +573,9 @@ registerChannelAdapter('matrix', {
                 log.warn('Matrix crypto persist failed', { err }),
               );
             }, CRYPTO_PERSIST_INTERVAL_MS).unref?.();
+            // Reaction-approval poll: resolves ✅/❌ reactions on approval cards
+            // that the sync timeline doesn't surface in E2EE rooms.
+            startApprovalReactionPoll(matrixAdapter, hostConfig.onAction.bind(hostConfig));
             resolve();
           }
         }, 500);

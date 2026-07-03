@@ -212,6 +212,21 @@ export function updatePendingApprovalStatus(approvalId: string, status: PendingA
 }
 
 /**
+ * All pending approvals for a channel that carry a delivered card message id —
+ * the set a channel can resolve via a reaction on the card. Used by the Matrix
+ * reaction-poll fallback (matrix.ts), which cannot rely on the timeline
+ * callback firing for reactions to encrypted events.
+ */
+export function getPendingApprovalsWithMessageId(channelType: string): PendingApproval[] {
+  return getDb()
+    .prepare(
+      `SELECT * FROM pending_approvals
+       WHERE channel_type = ? AND platform_message_id IS NOT NULL AND status = 'pending'`,
+    )
+    .all(channelType) as PendingApproval[];
+}
+
+/**
  * Park an approval in the "rejected, awaiting reason" hold: the admin clicked
  * "Reject with reason…" and we're waiting for their one-line reply. `expiresAt`
  * is the deadline after which the host sweep finalizes a plain reject (so a
