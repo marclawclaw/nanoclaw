@@ -50,6 +50,14 @@ describe('approvalReactionDecision', () => {
     expect(approvalReactionDecision(undefined, '🎉')).toBeNull();
     expect(approvalReactionDecision(undefined, undefined)).toBeNull();
   });
+
+  it('matches emojis carrying the U+FE0F/U+FE0E variation selector', () => {
+    // Element sends "✅️"/"👍️" (glyph + U+FE0F) — must still resolve.
+    expect(approvalReactionDecision(undefined, '✅️')).toBe('approve');
+    expect(approvalReactionDecision(undefined, '\u{1F44D}️')).toBe('approve');
+    expect(approvalReactionDecision(undefined, '❌️')).toBe('reject');
+    expect(approvalReactionDecision(undefined, '\u{1F44E}️')).toBe('reject');
+  });
 });
 
 describe('approval card message-id reverse lookup', () => {

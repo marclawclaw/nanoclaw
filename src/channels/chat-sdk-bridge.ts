@@ -120,12 +120,22 @@ function resolveSelectedOption(
 // are ignored.
 const APPROVE_REACTIONS = new Set(['✅', '👍', 'white_check_mark', 'heavy_check_mark', '+1', 'thumbsup']);
 const REJECT_REACTIONS = new Set(['❌', '👎', 'x', 'negative_squared_cross_mark', '-1', 'thumbsdown']);
+
+// Clients often append the U+FE0F emoji variation selector (and sometimes
+// U+FE0E), so a raw reaction key arrives as "✅️"/"👍️" — not the bare glyph in
+// the sets above. Strip those (and whitespace) before matching, or every
+// emoji-presentation reaction is silently ignored.
+function normalizeReactionKey(key: string): string {
+  return key.replace(/[︎️]/g, '').trim();
+}
+
 export function approvalReactionDecision(
   emojiName: string | undefined,
   rawEmoji: string | undefined,
 ): 'approve' | 'reject' | null {
-  for (const key of [rawEmoji, emojiName]) {
-    if (!key) continue;
+  for (const raw of [rawEmoji, emojiName]) {
+    if (!raw) continue;
+    const key = normalizeReactionKey(raw);
     if (APPROVE_REACTIONS.has(key)) return 'approve';
     if (REJECT_REACTIONS.has(key)) return 'reject';
   }

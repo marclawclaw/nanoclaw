@@ -495,11 +495,9 @@ function startApprovalReactionPoll(
         try {
           const res: any = await client.relations(roomID, messageId, 'm.annotation', 'm.reaction');
           events = res?.events ?? [];
-        } catch (err) {
-          log.info('Approval reaction poll: relations err', { roomID, messageId, err: String(err) });
+        } catch {
           continue; // wrong room / not found — try the next candidate
         }
-        log.info('Approval reaction poll: probe', { roomID, messageId, count: events.length });
         if (events.length === 0) continue;
         roomForEvent.set(messageId, roomID); // lock in the room for this card
         for (const ev of events) {
@@ -507,7 +505,6 @@ function startApprovalReactionPoll(
           if (!evId || handled.has(evId)) continue;
           const sender = typeof ev.getSender === 'function' ? ev.getSender() : undefined;
           const key = ev.getContent?.()?.['m.relates_to']?.key;
-          log.info('Approval reaction poll: reaction', { sender, botId, key });
           if (!sender || sender === botId) {
             handled.add(evId);
             continue;
