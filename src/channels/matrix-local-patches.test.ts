@@ -64,6 +64,26 @@ describe('local matrix patches', () => {
     expect(src).not.toContain('otkSelfHeal');
   });
 
+  it('matrix.ts replies into the last-known DM room, not an openDM-picked one', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'matrix.ts'), 'utf8');
+    // outbound prefers the remembered room (in-memory or persisted) and only
+    // falls back to openDM when the user has never DM'd us — fixes replies
+    // landing in a fresh/unencrypted room on a bot with empty m.direct.
+    expect(src).toContain('getRememberedDmRoom');
+    expect(src).toContain('reusing known DM room');
+    // the reverse map is persisted when a genuine inbound DM is learned
+    expect(src).toContain('learnDmRoom');
+    expect(src).toContain('rememberDmRoom');
+  });
+
+  it('matrix-dm-rooms exports the remember/get helpers', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'matrix-dm-rooms.ts'), 'utf8');
+    expect(src).toContain('export function rememberDmRoom');
+    expect(src).toContain('export function getRememberedDmRoom');
+    // channel-local table, created lazily — no core migration
+    expect(src).toContain('CREATE TABLE IF NOT EXISTS matrix_dm_rooms');
+  });
+
   it('matrix-idb-persist exports restore/persist', () => {
     const src = fs.readFileSync(path.join(__dirname, 'matrix-idb-persist.ts'), 'utf8');
     expect(src).toContain('export async function persistCryptoStore');
