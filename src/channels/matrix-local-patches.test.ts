@@ -84,6 +84,22 @@ describe('local matrix patches', () => {
     expect(src).toContain('CREATE TABLE IF NOT EXISTS matrix_dm_rooms');
   });
 
+  it('matrix.ts surfaces + decrypts encrypted attachments', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'matrix.ts'), 'utf8');
+    // overrides the adapter's extractAttachments so encrypted content.file
+    // (which the vendored adapter drops) becomes a decrypting attachment.
+    expect(src).toContain('extractAttachments');
+    expect(src).toContain('encryptedFileInfo');
+    expect(src).toContain('decryptMatrixAttachment');
+  });
+
+  it('matrix-attachments exports the parse/decrypt helpers', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'matrix-attachments.ts'), 'utf8');
+    expect(src).toContain('export function encryptedFileInfo');
+    expect(src).toContain('export function decryptMatrixAttachment');
+    expect(src).toContain('aes-256-ctr');
+  });
+
   it('matrix-idb-persist exports restore/persist', () => {
     const src = fs.readFileSync(path.join(__dirname, 'matrix-idb-persist.ts'), 'utf8');
     expect(src).toContain('export async function persistCryptoStore');
