@@ -114,4 +114,24 @@ describe('local matrix patches', () => {
     expect(src).toContain('export async function persistCryptoStore');
     expect(src).toContain('export async function restoreCryptoStore');
   });
+  it('event-timeline.js caps live timeline at 200 events', () => {
+    const root = path.join(__dirname, '../../node_modules/.pnpm');
+    const dir = fs.readdirSync(root).find((d) => d.startsWith('matrix-js-sdk@'));
+    expect(dir).toBeTruthy();
+    const f = path.join(root, dir!, 'node_modules/matrix-js-sdk/lib/models/event-timeline.js');
+    const src = fs.readFileSync(f, 'utf8');
+    expect(src).toContain('local-patch: evicting-timeline');
+    expect(src).toContain('this.events.length > 200');
+    expect(src).toContain('this.events.splice(0, _evictCount)');
+  });
+
+  it('sync-accumulator.js force-truncates timeline without requiring a token', () => {
+    const root = path.join(__dirname, '../../node_modules/.pnpm');
+    const dir = fs.readdirSync(root).find((d) => d.startsWith('matrix-js-sdk@'));
+    expect(dir).toBeTruthy();
+    const f = path.join(root, dir!, 'node_modules/matrix-js-sdk/lib/sync-accumulator.js');
+    const src = fs.readFileSync(f, 'utf8');
+    expect(src).toContain('local-patch: force-truncate');
+    expect(src).toContain('var cutIndex = startIndex');
+  });
 });
