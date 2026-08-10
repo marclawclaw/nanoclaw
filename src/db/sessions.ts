@@ -184,6 +184,47 @@ export function updatePendingApprovalStatus(approvalId: string, status: PendingA
   getDb().prepare('UPDATE pending_approvals SET status = ? WHERE approval_id = ?').run(status, approvalId);
 }
 
+/**
+ * Record the platform message id of a delivered approval card. Lets a channel
+ * that lacks interactive buttons (e.g. Matrix) resolve the approval from a
+ * reaction on the card — see getPendingApprovalByPlatformMessageId.
+ */
+export function setApprovalPlatformMessageId(approvalId: string, channelType: string, platformMessageId: string): void {
+  getDb()
+    .prepare('UPDATE pending_approvals SET channel_type = ?, platform_message_id = ? WHERE approval_id = ?')
+    .run(channelType, platformMessageId, approvalId);
+}
+
+/**
+ * Reverse-lookup a pending approval by the platform message id of its delivered
+ * card. Used by the reaction-fallback path on button-less channels: a reaction
+ * carries the reacted-to message id, which we map back to the approval row.
+ * Scoped by channel_type so message ids never collide across platforms.
+ */
+export function getPendingApprovalByPlatformMessageId(
+  channelType: string,
+  platformMessageId: string,
+): PendingApproval | undefined {
+  return getDb()
+    .prepare('SELECT * FROM pending_approvals WHERE channel_type = ? AND platform_message_id = ?')
+    .get(channelType, platformMessageId) as PendingApproval | undefined;
+}
+
+/**
+ * All pending approvals for a channel that carry a delivered card message id —
+ * the set a channel can resolve via a reaction on the card. Used by the Matrix
+ * reaction-poll fallback (matrix.ts), which cannot rely on the timeline
+ * callback firing for reactions to encrypted events.
+ */
+export function getPendingApprovalsWithMessageId(channelType: string): PendingApproval[] {
+  return getDb()
+    .prepare(
+      `SELECT * FROM pending_approvals
+       WHERE channel_type = ? AND platform_message_id IS NOT NULL AND status = 'pending'`,
+    )
+    .all(channelType) as PendingApproval[];
+}
+
 export function deletePendingApproval(approvalId: string): void {
   getDb().prepare('DELETE FROM pending_approvals WHERE approval_id = ?').run(approvalId);
 }
