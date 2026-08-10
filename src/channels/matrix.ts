@@ -20,6 +20,8 @@ import { readEnvFile } from '../env.js';
 import type { ChannelDefaults } from './adapter.js';
 import { createChatSdkBridge } from './chat-sdk-bridge.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import { getDb } from '../db/connection.js';
+import { getRememberedDmRoom, getHandleForDmRoom, rememberDmRoom } from './matrix-dm-rooms.js';
 
 /**
  * Assumes a dedicated bot account on a homeserver (the common install).
@@ -67,8 +69,72 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
   const origStartTyping = adapter.startTyping.bind(adapter);
   const origChannelIdFromThreadId = adapter.channelIdFromThreadId.bind(adapter);
 
+  // Authoritative DM check: a room is a DM iff it appears in the bot's
+  // m.direct account data. This does not depend on m.room.name having synced
+  // into room.currentState (which races at dispatch time), so named space
+  // rooms with 2 members are reliably NOT treated as DMs. Returns:
+  //   true  = room is a known direct chat
+  //   false = room is explicitly NOT in m.direct
+  //   null  = m.direct unavailable; caller falls back to the heuristic.
+  function isRoomInMDirect(client: any, roomID: string): boolean | null {
+    try {
+      const ev = client?.getAccountData?.('m.direct');
+      const content = ev?.getContent?.();
+      if (!content || typeof content !== 'object') return null;
+      for (const rooms of Object.values(content)) {
+        if (Array.isArray(rooms) && rooms.includes(roomID)) return true;
+      }
+      return false;
+    } catch {
+      return null;
+    }
+  }
+
+  // Authoritative non-DM check: a Matrix room registered in messaging_groups
+  // with is_group=1 is a known group room and must NEVER be treated as a DM,
+  // regardless of sync timing. This closes the restart race where a named
+  // room's m.room.name state hasn't yet synced into room.currentState at
+  // dispatch time (and m.direct is unavailable), which otherwise collapsed a
+  // 2-member named room into the "<=2 members => DM" heuristic and misrouted
+  // replies to the user's 1:1 DM. messaging_groups stores the platform_id as
+  // "matrix:" + encodeURIComponent(roomID). Cached for the process lifetime.
+  const registeredGroupRoomCache = new Map<string, boolean>();
+  function isRegisteredGroupRoom(roomID: string): boolean {
+    const cached = registeredGroupRoomCache.get(roomID);
+    if (cached !== undefined) return cached;
+    let result = false;
+    try {
+      const platformId = `matrix:${encodeURIComponent(roomID)}`;
+      const row = getDb()
+        .prepare(
+          `SELECT 1 FROM messaging_groups WHERE channel_type = 'matrix' AND is_group = 1 AND platform_id = ? LIMIT 1`,
+        )
+        .get(platformId);
+      result = row !== undefined;
+    } catch {
+      // DB unavailable (e.g. early startup) — fall through to heuristics.
+      return false;
+    }
+    registeredGroupRoomCache.set(roomID, result);
+    return result;
+  }
+
   // roomId → user handle, used to rewrite inbound channel IDs.
   const roomToUserCache = new Map<string, string>();
+  // handle → roomId, the reverse: the room a user last DM'd us from, used to
+  // route outbound replies back into that same (E2EE) room instead of letting
+  // openDM pick an arbitrary one. Mirrored to matrix_dm_rooms so it survives a
+  // restart (a restart otherwise empties the cache and the first reply before
+  // the next inbound would openDM the wrong room again).
+  const userToRoomCache = new Map<string, string>();
+
+  // Record both directions when we learn that `roomID` is `userHandle`'s DM
+  // room. Persist the reverse mapping so outbound survives restarts.
+  function learnDmRoom(roomID: string, userHandle: string): void {
+    roomToUserCache.set(roomID, userHandle);
+    userToRoomCache.set(userHandle, roomID);
+    rememberDmRoom(userHandle, roomID, new Date().toISOString());
+  }
 
   function isUserHandle(threadId: string): boolean {
     try {
@@ -83,12 +149,32 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
     if (!isUserHandle(threadId)) return threadId;
 
     const userHandle = threadId.startsWith('matrix:') ? threadId.slice('matrix:'.length) : threadId;
-    log.info('Matrix: resolving DM room for user handle', { userHandle });
+
+    // Prefer the room this user last DM'd us from (in-memory, then persisted).
+    // This is the room they actually wrote in — replying there keeps the
+    // conversation in the same (E2EE) room. openDM is only a fallback for a
+    // user we have never received a DM from, because on a bot with empty
+    // m.direct it resolves to an arbitrary, often fresh/unencrypted room.
+    const remembered = userToRoomCache.get(userHandle) ?? getRememberedDmRoom(userHandle);
+    if (remembered) {
+      userToRoomCache.set(userHandle, remembered);
+      roomToUserCache.set(remembered, userHandle);
+      log.info('Matrix: reusing known DM room for user handle', { userHandle, roomID: remembered });
+      // Room IDs contain ":" so they must be encoded via the adapter, not
+      // interpolated raw (encodeThreadId URI-encodes the roomID).
+      return adapter.encodeThreadId({ roomID: remembered });
+    }
+
+    log.info('Matrix: resolving DM room for user handle via openDM', { userHandle });
     const resolved = await adapter.openDM(userHandle);
 
     try {
       const { roomID } = adapter.decodeThreadId(resolved);
+      // Do NOT persist the openDM result as authoritative: it may be the wrong
+      // room. Only seed the in-memory reverse cache so repeated sends in this
+      // process are consistent; the next genuine inbound will correct it.
       roomToUserCache.set(roomID, userHandle);
+      userToRoomCache.set(userHandle, roomID);
     } catch {
       // decode failure is non-fatal — outbound still works
     }
@@ -103,20 +189,46 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
       const { roomID } = adapter.decodeThreadId(threadId);
       if (!roomID.startsWith('!')) return origChannelIdFromThreadId(threadId);
 
+      // Registered group rooms keep their room-based identity, always.
+      if (isRegisteredGroupRoom(roomID)) return origChannelIdFromThreadId(threadId);
+
       const cached = roomToUserCache.get(roomID);
-      if (cached) return `matrix:${cached}`;
+      if (cached) {
+        userToRoomCache.set(cached, roomID);
+        return `matrix:${cached}`;
+      }
+
+      // Persisted DM room? Survives restarts: a room we've previously learned as
+      // a user's DM stays a DM even when the in-memory cache is cold and the
+      // live heuristics below are inconclusive (empty m.direct / unsynced
+      // state). Without this, a known DM room can be misclassified as a group on
+      // the first message after a restart and auto-registered as is_group=1,
+      // which then permanently locks it out of the DM path.
+      const persistedHandle = getHandleForDmRoom(roomID);
+      if (persistedHandle) {
+        learnDmRoom(roomID, persistedHandle);
+        return `matrix:${persistedHandle}`;
+      }
 
       // Not cached — check if this is a DM by membership count
       const client = (adapter as any).client;
       const room = client?.getRoom(roomID);
       if (!room) return origChannelIdFromThreadId(threadId);
+      // Named rooms (e.g. purpose rooms in a space) are never DMs, even with
+      // only two members — keep room-based identity so each room maps to its
+      // own messaging group. True Element DMs carry no m.room.name event.
+      if (room.currentState?.getStateEvents?.('m.room.name', '')) return origChannelIdFromThreadId(threadId);
+      const direct = isRoomInMDirect(client, roomID);
+      if (direct === false) return origChannelIdFromThreadId(threadId);
       if (room.getJoinedMemberCount() > 2) return origChannelIdFromThreadId(threadId);
 
       const botId = (adapter as any).userID;
       const otherMember = room.getJoinedMembers().find((m: { userId: string }) => m.userId !== botId);
       if (!otherMember) return origChannelIdFromThreadId(threadId);
 
-      roomToUserCache.set(roomID, otherMember.userId);
+      // Genuine inbound DM: learn (and persist) that this user's DM room is
+      // `roomID`, so outbound replies go back to this same room.
+      learnDmRoom(roomID, otherMember.userId);
       return `matrix:${otherMember.userId}`;
     } catch {
       return origChannelIdFromThreadId(threadId);
@@ -130,10 +242,19 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
   (adapter as any).isDM = (threadId: string): boolean => {
     try {
       const { roomID } = adapter.decodeThreadId(threadId);
+      // Registered group rooms are never DMs, regardless of sync timing.
+      if (isRegisteredGroupRoom(roomID)) return false;
+      // A room we've previously learned as a user's DM stays a DM even at cold
+      // start (empty m.direct / unsynced state) — so the message dispatches as a
+      // DM (isGroup=false) and isn't auto-registered as a group room.
+      if (getHandleForDmRoom(roomID)) return true;
       const client = (adapter as any).client;
       if (!client) return false;
       const room = client.getRoom(roomID);
       if (!room) return false;
+      if (room.currentState?.getStateEvents?.('m.room.name', '')) return false;
+      const direct = isRoomInMDirect(client, roomID);
+      if (direct !== null) return direct;
       const members = room.getJoinedMemberCount();
       return members <= 2;
     } catch {
