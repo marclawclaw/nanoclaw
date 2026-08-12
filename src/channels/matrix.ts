@@ -20,6 +20,7 @@ import { readEnvFile } from '../env.js';
 import type { ChannelDefaults } from './adapter.js';
 import { createChatSdkBridge } from './chat-sdk-bridge.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import { decryptMatrixAttachment, encryptedFileInfo } from './matrix-attachments.js';
 
 /**
  * Assumes a dedicated bot account on a homeserver (the common install).
@@ -152,6 +153,58 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
   adapter.startTyping = async (threadId: string) => {
     const resolvedTid = await resolveThreadId(threadId);
     return origStartTyping(resolvedTid);
+  };
+
+  // Encrypted-attachment support. The vendored adapter's extractAttachments only
+  // reads the plaintext `content.url`; for an E2EE image/file the mxc lives at
+  // `content.file.url` with the AES-256-CTR key/iv/hashes, so extractAttachments
+  // returns [] and the agent never sees the attachment. Override it: keep the
+  // plaintext path, and when it comes back empty but an encrypted `content.file`
+  // is present, surface an attachment whose fetchData downloads the blob and
+  // decrypts it (verifying the ciphertext sha256). extractAttachments is called
+  // via `this.` in the adapter, so this override is what the message path uses.
+  // extractAttachments is a private method on the adapter class; the fork reaches
+  // adapter internals via `as any` throughout (client, userID, …). Same here.
+  const origExtractAttachments = (adapter as any).extractAttachments.bind(adapter);
+  (adapter as any).extractAttachments = (content: any): any[] => {
+    const plain = origExtractAttachments(content);
+    if (plain && plain.length > 0) return plain;
+
+    const enc = encryptedFileInfo(content);
+    if (!enc) return plain ?? [];
+
+    const info = content?.info && typeof content.info === 'object' ? content.info : undefined;
+    const mimeType = typeof info?.mimetype === 'string' ? info.mimetype : undefined;
+    const client = (adapter as any).client;
+
+    return [
+      {
+        type: (adapter as any).attachmentTypeForContent
+          ? (adapter as any).attachmentTypeForContent(content, mimeType)
+          : 'file',
+        url: enc.url,
+        name: typeof content?.body === 'string' ? content.body : undefined,
+        mimeType,
+        size: typeof info?.size === 'number' ? info.size : undefined,
+        width: typeof info?.w === 'number' ? info.w : undefined,
+        height: typeof info?.h === 'number' ? info.h : undefined,
+        fetchData: async (): Promise<Buffer> => {
+          const downloadURL = (adapter as any).resolveAttachmentDownloadURL?.(enc.url, client) ?? enc.url;
+          if (!downloadURL) {
+            throw new Error(`Matrix: cannot resolve download URL for encrypted attachment ${enc.url}`);
+          }
+          const accessToken = typeof client?.getAccessToken === 'function' ? client.getAccessToken() : undefined;
+          const response = await fetch(downloadURL, {
+            headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : undefined,
+          });
+          if (!response.ok) {
+            throw new Error(`Matrix: failed to fetch encrypted attachment (${response.status} ${response.statusText})`);
+          }
+          const ciphertext = Buffer.from(await response.arrayBuffer());
+          return decryptMatrixAttachment(ciphertext, enc);
+        },
+      },
+    ];
   };
 
   return adapter;
