@@ -19,7 +19,7 @@ import {
 import { log } from '../log.js';
 import { SqliteStateAdapter } from '../state-sqlite.js';
 import { registerWebhookAdapter } from '../webhook-server.js';
-import { getAskQuestionRender } from '../db/sessions.js';
+import { getAskQuestionRender, getPendingApprovalByPlatformMessageId } from '../db/sessions.js';
 import { normalizeOptions, type NormalizedOption } from './ask-question.js';
 import type { ChannelAdapter, ChannelDefaults, ChannelSetup, InboundMessage } from './adapter.js';
 
@@ -134,6 +134,36 @@ export function splitForLimit(text: string, limit: number): string[] {
   }
   if (remaining.length > 0) chunks.push(remaining);
   return chunks;
+}
+
+// Map an approval-card reaction to a decision value matching the approval
+// card's options (`approve`/`reject` — see APPROVAL_OPTIONS in the approvals
+// primitive). Accepts both raw unicode (event.rawEmoji, e.g. "✅") and the
+// shortcode/name form (event.emoji.name, e.g. "white_check_mark") since
+// adapters differ. Returns null for any other emoji so unrelated reactions
+// are ignored.
+const APPROVE_REACTIONS = new Set(['✅', '👍', 'white_check_mark', 'heavy_check_mark', '+1', 'thumbsup']);
+const REJECT_REACTIONS = new Set(['❌', '👎', 'x', 'negative_squared_cross_mark', '-1', 'thumbsdown']);
+
+// Clients often append the U+FE0F emoji variation selector (and sometimes
+// U+FE0E), so a raw reaction key arrives as "✅️"/"👍️" — not the bare glyph in
+// the sets above. Strip those (and whitespace) before matching, or every
+// emoji-presentation reaction is silently ignored.
+function normalizeReactionKey(key: string): string {
+  return key.replace(/[\uFE0E\uFE0F]/g, '').trim();
+}
+
+export function approvalReactionDecision(
+  emojiName: string | undefined,
+  rawEmoji: string | undefined,
+): 'approve' | 'reject' | null {
+  for (const raw of [rawEmoji, emojiName]) {
+    if (!raw) continue;
+    const key = normalizeReactionKey(raw);
+    if (APPROVE_REACTIONS.has(key)) return 'approve';
+    if (REJECT_REACTIONS.has(key)) return 'reject';
+  }
+  return null;
 }
 
 export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter {
@@ -328,6 +358,28 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         }
 
         setupConfig.onAction(questionId, selectedOption, userId);
+      });
+
+      // Reaction-fallback for approval cards on channels without interactive
+      // buttons (e.g. Matrix). The card's Approve/Reject buttons render as inert
+      // text there and never emit onAction, so an admin can't resolve an approval
+      // by clicking. Instead, an admin reacts to the card: ✅/👍 approves, ❌/👎
+      // rejects. We map the reacted-to message id back to its pending approval and
+      // drive the same onAction path a button click would. Authorization (is the
+      // reactor an admin) is enforced downstream by the approvals response handler.
+      chat.onReaction?.(async (event) => {
+        if (!event.added) return; // ignore reaction removals
+        const decision = approvalReactionDecision(event.emoji?.name, event.rawEmoji);
+        if (!decision) return;
+        const approval = getPendingApprovalByPlatformMessageId(adapter.name, event.messageId);
+        if (!approval) return; // reaction not on a known approval card
+        const userId = event.user?.userId || '';
+        log.info('Approval reaction received', {
+          approvalId: approval.approval_id,
+          decision,
+          channelType: adapter.name,
+        });
+        setupConfig.onAction(approval.approval_id, decision, userId);
       });
 
       await chat.initialize();
