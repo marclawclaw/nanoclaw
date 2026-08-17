@@ -53,6 +53,26 @@ describe('local matrix patches', () => {
     expect(src).toContain('failed to register encryptor for encrypted room');
   });
 
+  it('matrix.ts refreshes encrypt targets from the server and fails closed on a self-only set', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'matrix.ts'), 'utf8');
+    // the member list is refetched from the server for encrypted rooms; the
+    // SDK's loadMembersIfNeeded memo would otherwise pin a stale cold-start
+    // list and encrypt for the bot alone (recipients: "Unable to decrypt").
+    expect(src).toContain('refreshEncryptionMembers');
+    expect(src).toContain('loadMembersFromServer');
+    expect(src).toContain('setOutOfBandMembers');
+    // the memo must be cleared, or getEncryptionTargetMembers replays the stale list
+    expect(src).toContain('room.membersPromise');
+    // and it runs before the already-configured early return
+    const refreshAt = src.indexOf('await refreshEncryptionMembers');
+    const encryptorGateAt = src.indexOf('if (!crypto.roomEncryptors?.[roomID]) {');
+    expect(refreshAt).toBeGreaterThan(-1);
+    expect(refreshAt).toBeLessThan(encryptorGateAt);
+    // fail closed: never send a message only we can read
+    expect(src).toContain('getEncryptionTargetMembers');
+    expect(src).toContain('exclude its other members');
+  });
+
   it('matrix.ts wires durable (sqlite-backed) crypto persistence', () => {
     const src = fs.readFileSync(path.join(__dirname, 'matrix.ts'), 'utf8');
     // fake-indexeddb gives the Rust crypto store an IndexedDB on Node;

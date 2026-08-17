@@ -300,6 +300,8 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
   const encryptorEnsured = new Set<string>();
   // roomID -> server-confirmed encrypted? (undefined = not yet checked)
   const serverEncryptedVerdict = new Map<string, boolean>();
+  // roomIDs whose member list we already refetched from the server this process
+  const membersRefreshed = new Set<string>();
 
   async function isRoomEncryptedOnServer(client: any, roomID: string): Promise<boolean> {
     const cached = serverEncryptedVerdict.get(roomID);
@@ -311,6 +313,60 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
     return encrypted;
   }
 
+  // Defect C — the megolm key gets shared with the bot's own device only, so
+  // every other member sees "Unable to decrypt message".
+  //
+  // Same root as A/B: an unreliable local signal consulted at cold start. The
+  // SDK picks encrypt targets from room.getEncryptionTargetMembers(), which
+  // awaits room.loadMembersIfNeeded(). That memoizes into room.membersPromise
+  // and returns it forever after, so the member list is fetched at most ONCE
+  // per process (room.js loadMembersIfNeeded) — and that one fetch only reaches
+  // the server when the local store has no cached members OR
+  // room.hasEncryptionStateEvent() is true (room.js loadMembers):
+  //
+  //     if (rawMembersEvents === null || this.hasEncryptionStateEvent()) {
+  //       fromServer = true;
+  //       rawMembersEvents = await this.loadMembersFromServer();
+  //
+  // hasEncryptionStateEvent() reading FALSE after a restart is exactly defect B
+  // above. So a cold start with stale cached out-of-band members takes neither
+  // branch: no server refetch, and the memo pins the incomplete list for the
+  // life of the process. Observed in the admin room, whose server-side
+  // membership is 3 joined users while every send logged
+  // "Encrypting for users: [ '@marclaw:matrix.org (join)' ]".
+  //
+  // Fix: for a server-confirmed-encrypted room, refetch the member list from
+  // the server once per process and install it, clearing the memo so the SDK
+  // cannot hand back the stale one. Uses the SDK's own loadMembersFromServer +
+  // setOutOfBandMembers; no membership logic of ours.
+  async function refreshEncryptionMembers(client: any, room: any, roomID: string): Promise<void> {
+    if (membersRefreshed.has(roomID)) return;
+    membersRefreshed.add(roomID);
+    try {
+      const rawMembers: any[] = await room.loadMembersFromServer();
+      const mapper = client.getEventMapper();
+      const state = room.currentState;
+      // setOutOfBandMembers is a no-op unless the OOB status is InProgress, and
+      // markOutOfBandMembersStarted only advances from NotStarted — so a room
+      // whose first load already Finished needs the reset first (room-state.js
+      // clearOutOfBandMembers -> NotStarted). Members received via /sync are
+      // never replaced by this path (setOutOfBandMember bails on non-OOB
+      // members), so only the stale lazy-loaded entries are refreshed.
+      state?.clearOutOfBandMembers?.();
+      state?.markOutOfBandMembersStarted?.();
+      state?.setOutOfBandMembers?.(rawMembers.map(mapper));
+      // Drop the memo: a later getEncryptionTargetMembers() must not be served
+      // the pre-refresh promise. It resolves false (= "not from server"), which
+      // only suppresses a redundant store write.
+      room.membersPromise = Promise.resolve(false);
+    } catch (err) {
+      // Non-fatal on its own — the target-set guard below is what refuses to
+      // send an undecryptable message.
+      membersRefreshed.delete(roomID);
+      log.warn('Matrix: could not refresh members for encrypted room', { roomID, err });
+    }
+  }
+
   // Throws if the room is encrypted but we cannot get an encryptor registered —
   // the caller must NOT fall through to a plaintext send in that case.
   async function ensureRoomEncryptionConfigured(threadId: string): Promise<void> {
@@ -320,42 +376,64 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
     } catch {
       return;
     }
-    if (!roomID.startsWith('!') || encryptorEnsured.has(roomID)) return;
+    if (!roomID.startsWith('!')) return;
 
     const client = (adapter as any).client;
     const crypto = client?.getCrypto?.();
     const room = client?.getRoom?.(roomID);
     if (!client || !crypto || !room || typeof crypto.onCryptoEvent !== 'function') return;
 
-    // Already configured (encryptor present) — nothing to do.
-    if (crypto.roomEncryptors?.[roomID]) {
-      encryptorEnsured.add(roomID);
-      return;
-    }
-
     // Authoritative check: ask the server. Unencrypted rooms: no-op.
+    // (Checked before the encryptorEnsured short-circuit so the member refresh
+    // and target-set guard below run even on a room configured earlier.)
     if (!(await isRoomEncryptedOnServer(client, roomID))) return;
 
-    // Encrypted server-side but no encryptor yet — register it from /state.
-    const rawState: any[] = await client.roomState(roomID);
-    const rawEnc = rawState.find((e) => e?.type === 'm.room.encryption' && (e?.state_key ?? '') === '');
-    if (!rawEnc) {
-      // Verdict said encrypted but the event vanished — refuse to risk plaintext.
-      throw new Error(`Matrix: encrypted room ${roomID} has no m.room.encryption in /state`);
-    }
-    const encEvent = client.getEventMapper()(rawEnc);
+    // Correct the member list BEFORE anything returns early — a room whose
+    // encryptor is already registered is exactly the case that used to skip
+    // this and keep encrypting for the bot alone (defect C).
+    await refreshEncryptionMembers(client, room, roomID);
 
-    // Member list must be real before encrypt-targeting (lazy-load gave only 1).
-    await room.loadMembersIfNeeded?.().catch(() => {});
-
-    await crypto.onCryptoEvent(room, encEvent);
-
-    // FAIL CLOSED: only proceed if the encryptor is actually registered now.
     if (!crypto.roomEncryptors?.[roomID]) {
-      throw new Error(`Matrix: failed to register encryptor for encrypted room ${roomID}`);
+      // Encrypted server-side but no encryptor yet — register it from /state.
+      const rawState: any[] = await client.roomState(roomID);
+      const rawEnc = rawState.find((e) => e?.type === 'm.room.encryption' && (e?.state_key ?? '') === '');
+      if (!rawEnc) {
+        // Verdict said encrypted but the event vanished — refuse to risk plaintext.
+        throw new Error(`Matrix: encrypted room ${roomID} has no m.room.encryption in /state`);
+      }
+      const encEvent = client.getEventMapper()(rawEnc);
+
+      await crypto.onCryptoEvent(room, encEvent);
+
+      // FAIL CLOSED: only proceed if the encryptor is actually registered now.
+      if (!crypto.roomEncryptors?.[roomID]) {
+        throw new Error(`Matrix: failed to register encryptor for encrypted room ${roomID}`);
+      }
+      log.info('Matrix: registered room encryptor on demand (cold-start gap)', { roomID });
     }
-    encryptorEnsured.add(roomID);
-    log.info('Matrix: registered room encryptor on demand (cold-start gap)', { roomID });
+
+    // FAIL CLOSED on the encrypt target set. If the only target is ourselves in
+    // a room the server says has other joined members, the megolm key would go
+    // to nobody but us and every recipient would see "Unable to decrypt
+    // message". Refuse: a failed delivery that retries beats an undecryptable
+    // one that looks delivered.
+    const targets: any[] = await room.getEncryptionTargetMembers();
+    const targetIds: string[] = targets.map((m) => m?.userId).filter(Boolean);
+    const selfId = client.getUserId?.();
+    if (targetIds.length <= 1 && room.getJoinedMemberCount?.() > 1) {
+      throw new Error(
+        `Matrix: refusing to send into encrypted room ${roomID} — encrypt targets ` +
+          `[${targetIds.join(', ')}] exclude its other members (joined=${room.getJoinedMemberCount()})`,
+      );
+    }
+    if (!encryptorEnsured.has(roomID)) {
+      encryptorEnsured.add(roomID);
+      log.info('Matrix: encrypted room ready', {
+        roomID,
+        targets: targetIds.length,
+        self: selfId,
+      });
+    }
   }
 
   adapter.postMessage = async (
