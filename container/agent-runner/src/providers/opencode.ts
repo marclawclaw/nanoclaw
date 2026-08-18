@@ -212,6 +212,25 @@ export function destroySharedRuntime(): void {
   sharedInit = null;
 }
 
+// Does the server still have this session?
+//   true  — confirmed present
+//   false — confirmed gone (404 / NotFoundError); safe to start fresh
+//   null  — inconclusive (transport/unknown error); caller must keep the session
+// Deliberately three-valued: treating "don't know" as "gone" would throw away a
+// live session's history on a transient blip.
+export async function sessionExists(client: OpencodeClient, sessionId: string): Promise<boolean | null> {
+  try {
+    const res = await client.session.get({ path: { id: sessionId } });
+    if (res.error) {
+      return STALE_SESSION_RE.test(JSON.stringify(res.error)) ? false : null;
+    }
+    return res.data ? true : null;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return STALE_SESSION_RE.test(msg) ? false : null;
+  }
+}
+
 function sessionErrorMessage(props: { error?: unknown }): string {
   const err = props.error as { data?: { message?: string } } | undefined;
   if (err && typeof err === 'object' && err.data && typeof err.data.message === 'string') {
@@ -225,6 +244,10 @@ export class OpenCodeProvider implements AgentProvider {
 
   private readonly options: ProviderOptions;
   private activeSessionId: string | undefined;
+  // Sessions confirmed to exist server-side. Sessions we create are live by
+  // construction; a resumed one is probed once and then trusted for the life of
+  // the process, so the check costs one request per container, not per turn.
+  private readonly validatedSessionIds = new Set<string>();
 
   constructor(options: ProviderOptions = {}) {
     this.options = options;
@@ -276,6 +299,34 @@ export class OpenCodeProvider implements AgentProvider {
         const text = pending.shift()!;
         let sessionId = self.activeSessionId;
 
+        // A resumed session id comes from the persisted continuation and may
+        // name a session the server no longer has (its storage under
+        // opencode-xdg/opencode/storage can be wiped independently of our DB).
+        // Prompting a vanished session is NOT an error: promptAsync accepts it,
+        // no events ever arrive, and the turn ends with an empty result — the
+        // agent silently answers nothing, every message, until the container is
+        // killed at the host's 30-minute ceiling. Neither existing recovery
+        // catches that: maybeRotateContinuation is not implemented here (an
+        // opencode session is server state, not a file we can stat), and
+        // isSessionInvalid only runs from a catch block that never fires.
+        // So verify before use — GET /session/:id answers 200 for a live
+        // session and 404 NotFoundError for a missing one — and fall through to
+        // the create path when it's gone. A probe failure that is NOT a clear
+        // "missing" verdict (server hiccup, transport error) keeps the session:
+        // resuming a live session wrongly discarded would lose its history.
+        if (sessionId && !self.validatedSessionIds.has(sessionId)) {
+          const exists = await sessionExists(client, sessionId);
+          if (exists === false) {
+            log(`Resumed session ${sessionId} no longer exists on the server — starting a fresh one`);
+            sessionId = undefined;
+            self.activeSessionId = undefined;
+          } else {
+            // true (confirmed) or null (inconclusive) — keep it. Only cache a
+            // confirmed verdict so an inconclusive probe retries next turn.
+            if (exists === true) self.validatedSessionIds.add(sessionId);
+          }
+        }
+
         if (!sessionId) {
           const created = await client.session.create();
           if (created.error) {
@@ -284,6 +335,8 @@ export class OpenCodeProvider implements AgentProvider {
           sessionId = created.data?.id;
           if (!sessionId) throw new Error('OpenCode: failed to create session (no id)');
           self.activeSessionId = sessionId;
+          // Just created it — no need to probe it later.
+          self.validatedSessionIds.add(sessionId);
         }
 
         if (!initYielded) {
