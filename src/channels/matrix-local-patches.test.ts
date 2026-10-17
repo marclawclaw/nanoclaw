@@ -131,8 +131,22 @@ describe('local matrix patches', () => {
 
   it('matrix-idb-persist exports restore/persist', () => {
     const src = fs.readFileSync(path.join(__dirname, 'matrix-idb-persist.ts'), 'utf8');
-    expect(src).toContain('export async function persistCryptoStore');
+    expect(src).toContain('export function persistCryptoStore');
     expect(src).toContain('export async function restoreCryptoStore');
+  });
+
+  it('matrix-idb-persist writes the snapshot atomically and never without an Olm account', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'matrix-idb-persist.ts'), 'utf8');
+    // One transaction covers the DELETE and every INSERT (a kill mid-persist
+    // used to leave a snapshot without core/account → new Olm account on boot).
+    expect(src).toMatch(
+      /const writeAll = sqlDb\.transaction\(\(\) => \{\s*for \(const snap of snapshots\) \{\s*clearData\.run/,
+    );
+    expect(src).not.toContain('const batchInsert');
+    expect(src).toContain('if (!hasOlmAccount(snapshots))');
+    expect(src).toContain('persistChain');
+    const matrix = fs.readFileSync(path.join(__dirname, 'matrix.ts'), 'utf8');
+    expect(matrix).toContain('onShutdown(() =>\n              persistCryptoStore(');
   });
   it('event-timeline.js caps live timeline at 200 events', () => {
     const root = path.join(__dirname, '../../node_modules/.pnpm');

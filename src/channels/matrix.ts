@@ -28,6 +28,7 @@ import { persistCryptoStore, restoreCryptoStore } from './matrix-idb-persist.js'
 import { getRememberedDmRoom, getHandleForDmRoom, getAllDmRoomIds, rememberDmRoom } from './matrix-dm-rooms.js';
 import { decryptMatrixAttachment, encryptedFileInfo } from './matrix-attachments.js';
 import { getPendingApprovalsWithMessageId } from '../db/sessions.js';
+import { onShutdown } from '../response-registry.js';
 import { approvalReactionDecision } from './chat-sdk-bridge.js';
 import path from 'path';
 
@@ -672,6 +673,13 @@ registerChannelAdapter('matrix', {
                 log.warn('Matrix crypto persist failed', { err }),
               );
             }, CRYPTO_PERSIST_INTERVAL_MS).unref?.();
+            // Final flush on SIGTERM (runs before adapter teardown), so OTKs
+            // uploaded since the last tick aren't forgotten across the restart.
+            onShutdown(() =>
+              persistCryptoStore(MATRIX_CRYPTO_STORE_PATH).catch((err) =>
+                log.warn('Matrix crypto persist on shutdown failed', { err }),
+              ),
+            );
             // Reaction-approval poll: resolves ✅/❌ reactions on approval cards
             // that the sync timeline doesn't surface in E2EE rooms.
             startApprovalReactionPoll(matrixAdapter, hostConfig.onAction.bind(hostConfig));

@@ -49,15 +49,73 @@ interface StoreSchema {
   indexes: IndexInfo[];
 }
 
+interface DbSnapshot {
+  name: string;
+  version: number;
+  schemas: StoreSchema[];
+  records: Map<string, Array<{ key: string; value: string }>>;
+}
+
+// The rust-crypto store's Olm account lives at core/account. Losing it makes
+// initRustCrypto mint a NEW account under the SAME device ID: new identity keys
+// replace ours on the server, the server keeps the dead account's one-time keys
+// (every later upload 400s "One time key … already exists"), senders encrypt to
+// keys we no longer hold, and the cross-signing signature stops matching.
+const CRYPTO_DB_SUFFIX = 'matrix-sdk-crypto';
+const ACCOUNT_STORE = 'core';
+const ACCOUNT_KEY = 'account';
+
+function hasOlmAccount(snapshots: DbSnapshot[]): boolean {
+  const crypto = snapshots.find((s) => s.name.endsWith(CRYPTO_DB_SUFFIX));
+  return Boolean(crypto?.records.get(ACCOUNT_STORE)?.some((r) => r.key === ACCOUNT_KEY));
+}
+
+// Persists are serialized: the 60s timer and the shutdown flush must never
+// interleave.
+let persistChain: Promise<void> = Promise.resolve();
+
 /**
  * Dump all IndexedDB databases to a SQLite file on disk.
+ *
+ * Everything is read first, then cleared + written in ONE SQLite transaction,
+ * so a process killed mid-persist (SIGTERM from RuntimeMaxSec, OOM abort)
+ * leaves the previous snapshot intact. The old code deleted all rows, then
+ * re-inserted store by store across awaits — a kill in between left a snapshot
+ * without core/account, and the next start silently created a new Olm account.
  */
-export async function persistCryptoStore(storePath: string): Promise<void> {
+export function persistCryptoStore(storePath: string): Promise<void> {
+  const run = persistChain.then(() => persistCryptoStoreNow(storePath));
+  persistChain = run.catch(() => {});
+  return run;
+}
+
+async function persistCryptoStoreNow(storePath: string): Promise<void> {
   const idb = idbGlobal.indexedDB;
   if (!idb || typeof idb.databases !== 'function') return;
 
   const databases = await idb.databases();
   if (databases.length === 0) return;
+
+  const snapshots: DbSnapshot[] = [];
+  for (const dbInfo of databases) {
+    if (!dbInfo.name) continue;
+    const db = await openIDB(dbInfo.name, dbInfo.version);
+    try {
+      const schemas = captureSchemas(db);
+      const records = new Map<string, Array<{ key: string; value: string }>>();
+      for (const schema of schemas) {
+        records.set(schema.name, await readAllRecords(db, schema.name));
+      }
+      snapshots.push({ name: dbInfo.name, version: dbInfo.version ?? 1, schemas, records });
+    } finally {
+      db.close();
+    }
+  }
+
+  if (!hasOlmAccount(snapshots)) {
+    log.warn('Matrix crypto store has no Olm account yet — not overwriting the on-disk snapshot');
+    return;
+  }
 
   fs.mkdirSync(storePath, { recursive: true });
   const sqlitePath = path.join(storePath, SQLITE_FILE);
@@ -85,57 +143,23 @@ export async function persistCryptoStore(storePath: string): Promise<void> {
   const insertData = sqlDb.prepare('INSERT OR REPLACE INTO idb_data (db, store, key, value) VALUES (?, ?, ?, ?)');
   const clearData = sqlDb.prepare('DELETE FROM idb_data WHERE db = ?');
 
-  for (const dbInfo of databases) {
-    if (!dbInfo.name) continue;
-
-    const db = await openIDB(dbInfo.name, dbInfo.version);
-    const storeSchemas: StoreSchema[] = [];
-
-    // Capture full schema: stores, keyPaths, indexes
-    for (const storeName of db.objectStoreNames) {
-      const tx = db.transaction(storeName, 'readonly');
-      const store = tx.objectStore(storeName);
-      const indexes: IndexInfo[] = [];
-      for (const idxName of store.indexNames) {
-        const idx = store.index(idxName);
-        indexes.push({
-          name: idxName,
-          keyPath: idx.keyPath,
-          unique: idx.unique,
-          multiEntry: idx.multiEntry,
-        });
+  // Synchronous from here on: no await between the DELETE and the last INSERT.
+  const writeAll = sqlDb.transaction(() => {
+    for (const snap of snapshots) {
+      clearData.run(snap.name);
+      insertMeta.run(snap.name, snap.version, JSON.stringify(snap.schemas));
+      for (const [storeName, records] of snap.records) {
+        for (const { key, value } of records) {
+          insertData.run(snap.name, storeName, key, value);
+        }
       }
-      storeSchemas.push({
-        name: storeName,
-        keyPath: store.keyPath,
-        autoIncrement: store.autoIncrement,
-        indexes,
-      });
     }
-
-    // Write schema and data in a single SQLite transaction
-    const writeAll = sqlDb.transaction(() => {
-      clearData.run(dbInfo.name);
-      insertMeta.run(dbInfo.name, dbInfo.version ?? 1, JSON.stringify(storeSchemas));
-    });
+  });
+  try {
     writeAll();
-
-    // Read and persist data from each object store
-    for (const schema of storeSchemas) {
-      const records = await readAllRecords(db, schema.name);
-      if (records.length > 0) {
-        const batchInsert = sqlDb.transaction(() => {
-          for (const { key, value } of records) {
-            insertData.run(dbInfo.name, schema.name, key, value);
-          }
-        });
-        batchInsert();
-      }
-    }
-    db.close();
+  } finally {
+    sqlDb.close();
   }
-
-  sqlDb.close();
   log.debug('Matrix crypto store persisted to disk', {
     sqlitePath,
     databases: databases.length,
@@ -173,6 +197,17 @@ export async function restoreCryptoStore(storePath: string): Promise<boolean> {
   if (metaRows.length === 0) {
     sqlDb.close();
     return false;
+  }
+
+  const account = sqlDb
+    .prepare('SELECT 1 FROM idb_data WHERE db LIKE ? AND store = ? AND key = ?')
+    .get(`%${CRYPTO_DB_SUFFIX}`, ACCOUNT_STORE, ACCOUNT_KEY);
+  if (!account) {
+    log.error(
+      'Matrix crypto snapshot has NO Olm account — rust-crypto will create a new one under the same device ID; ' +
+        'expect "One time key … already exists" and undecryptable messages. Rotate the device.',
+      { sqlitePath },
+    );
   }
 
   const dataStmt = sqlDb.prepare('SELECT store, key, value FROM idb_data WHERE db = ?');
@@ -244,6 +279,32 @@ export async function restoreCryptoStore(storePath: string): Promise<boolean> {
 }
 
 // --- Helpers ---
+
+/** Capture full schema: stores, keyPaths, indexes. */
+function captureSchemas(db: any): StoreSchema[] {
+  const storeSchemas: StoreSchema[] = [];
+  for (const storeName of db.objectStoreNames) {
+    const tx = db.transaction(storeName, 'readonly');
+    const store = tx.objectStore(storeName);
+    const indexes: IndexInfo[] = [];
+    for (const idxName of store.indexNames) {
+      const idx = store.index(idxName);
+      indexes.push({
+        name: idxName,
+        keyPath: idx.keyPath,
+        unique: idx.unique,
+        multiEntry: idx.multiEntry,
+      });
+    }
+    storeSchemas.push({
+      name: storeName,
+      keyPath: store.keyPath,
+      autoIncrement: store.autoIncrement,
+      indexes,
+    });
+  }
+  return storeSchemas;
+}
 
 function openIDB(name: string, version?: number): Promise<any> {
   return new Promise((resolve, reject) => {
