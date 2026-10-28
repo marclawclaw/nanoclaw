@@ -72,6 +72,19 @@ function createMockAdapter(
   };
 }
 
+describe('isNetworkError', () => {
+  it('retries Chat SDK NetworkError and matrix-js-sdk ConnectionError, not other errors', async () => {
+    const { isNetworkError } = await import('./channel-registry.js');
+    const named = (name: string) => Object.assign(new Error('fetch failed'), { name });
+    expect(isNetworkError(named('NetworkError'))).toBe(true);
+    // matrix-js-sdk at boot before the network is up: "ConnectionError: fetch failed"
+    expect(isNetworkError(named('ConnectionError'))).toBe(true);
+    expect(isNetworkError(named('MatrixError'))).toBe(false);
+    expect(isNetworkError(new Error('bad token'))).toBe(false);
+    expect(isNetworkError('ConnectionError')).toBe(false);
+  });
+});
+
 describe('channel registry', () => {
   // Import fresh modules for each test to avoid registry pollution
   beforeEach(async () => {

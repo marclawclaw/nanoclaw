@@ -8,13 +8,17 @@ import type { ChannelAdapter, ChannelRegistration, ChannelSetup, OutboundFile } 
 import type { ChannelDeliveryAdapter } from '../delivery.js';
 import { log } from '../log.js';
 
-const SETUP_RETRY_DELAYS_MS = [2000, 5000, 10000];
+// ~4 min in total: after a Pi reboot the network (Wi-Fi, NTP clock jump) can
+// take well over a minute, and a channel that gives up here stays dead until
+// a manual restart.
+const SETUP_RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000, 120000];
 
 /** Duck-type check — adapters that throw an Error with `name === 'NetworkError'`
- * (Chat SDK's `@chat-adapter/shared.NetworkError` and similar) get a retry on
- * setup. Avoids depending on `@chat-adapter/shared` at trunk level. */
-function isNetworkError(err: unknown): err is Error {
-  return err instanceof Error && err.name === 'NetworkError';
+ * (Chat SDK's `@chat-adapter/shared.NetworkError` and similar) or
+ * `'ConnectionError'` (matrix-js-sdk's "fetch failed") get a retry on setup.
+ * Avoids depending on `@chat-adapter/shared` at trunk level. */
+export function isNetworkError(err: unknown): err is Error {
+  return err instanceof Error && (err.name === 'NetworkError' || err.name === 'ConnectionError');
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
