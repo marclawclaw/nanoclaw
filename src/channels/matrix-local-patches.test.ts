@@ -122,6 +122,27 @@ describe('local matrix patches', () => {
     expect(src).toContain('decryptMatrixAttachment');
   });
 
+  it('matrix.ts holds live undecryptable events for a late room key', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'matrix.ts'), 'utf8');
+    expect(src).toContain('(adapter as any).onTimelineEvent = async');
+    expect(src).toContain('waitForLateRoomKey(event, LATE_ROOM_KEY_WAIT_MS)');
+    const dist = fs.readFileSync(
+      path.join(
+        __dirname,
+        '../../node_modules/.pnpm',
+        fs
+          .readdirSync(path.join(__dirname, '../../node_modules/.pnpm'))
+          .find((d) => d.startsWith('@beeper+chat-adapter-matrix@'))!,
+        'node_modules/@beeper/chat-adapter-matrix/dist/index.js',
+      ),
+      'utf8',
+    );
+    // the override relies on these adapter internals
+    expect(dist).toContain('async onTimelineEvent(event, room, toStartOfTimeline)');
+    expect(dist).toContain('this.onTimelineEvent(event, room, toStartOfTimeline)');
+    expect(dist).toContain('async tryDecryptEvent(event)');
+  });
+
   it('matrix-attachments exports the parse/decrypt helpers', () => {
     const src = fs.readFileSync(path.join(__dirname, 'matrix-attachments.ts'), 'utf8');
     expect(src).toContain('export function encryptedFileInfo');

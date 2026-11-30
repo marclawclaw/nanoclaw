@@ -27,6 +27,7 @@ import { getDb } from '../db/connection.js';
 import { persistCryptoStore, restoreCryptoStore } from './matrix-idb-persist.js';
 import { getRememberedDmRoom, getHandleForDmRoom, getAllDmRoomIds, rememberDmRoom } from './matrix-dm-rooms.js';
 import { decryptMatrixAttachment, encryptedFileInfo } from './matrix-attachments.js';
+import { LATE_ROOM_KEY_WAIT_MS, waitForLateRoomKey } from './matrix-late-keys.js';
 import { getPendingApprovalsWithMessageId } from '../db/sessions.js';
 import { onShutdown } from '../response-registry.js';
 import { approvalReactionDecision } from './chat-sdk-bridge.js';
@@ -451,6 +452,55 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
   adapter.startTyping = async (threadId: string) => {
     const resolvedTid = await resolveThreadId(threadId);
     return origStartTyping(resolvedTid);
+  };
+
+  // Late room keys. The adapter's onTimelineEvent decrypts an event once and,
+  // if its megolm key has not arrived yet, dispatches the "** Unable to decrypt
+  // … **" placeholder to the agent and marks the event processed, so the real
+  // text, decrypted moments later, is never delivered (see matrix-late-keys.ts).
+  // Decrypt first and hold an undecryptable live event until the SDK's retry
+  // succeeds or LATE_ROOM_KEY_WAIT_MS passes; then hand it to the adapter, whose
+  // own tryDecryptEvent is a no-op on an already-decrypted event. Only the live
+  // timeline path waits: history/thread fetches also call tryDecryptEvent and
+  // must not stall on old undecryptable events. The same event arrives via both
+  // RoomEvent.Timeline and ClientEvent.Event, so the wait is shared per event ID.
+  const origOnTimelineEvent = (adapter as any).onTimelineEvent.bind(adapter);
+  const lateKeyWaits = new Map<string, Promise<void>>();
+  async function holdForLateRoomKey(event: any): Promise<void> {
+    await (adapter as any).tryDecryptEvent(event);
+    const res = await waitForLateRoomKey(event, LATE_ROOM_KEY_WAIT_MS);
+    if (!res.waited) return;
+    const meta = {
+      eventId: event.getId?.(),
+      roomId: event.getRoomId?.(),
+      sender: event.getSender?.(),
+      sessionId: event.getWireContent?.()?.session_id,
+      waitedMs: res.waitedMs,
+    };
+    if (res.decrypted) log.info('Matrix: room key arrived late, event decrypted', meta);
+    else log.warn('Matrix: event still undecryptable after waiting for its room key', meta);
+  }
+  (adapter as any).onTimelineEvent = async (event: any, room: any, toStartOfTimeline: boolean) => {
+    const isLiveEncrypted =
+      !toStartOfTimeline &&
+      (adapter as any).liveSyncReady &&
+      (adapter as any).e2eeEnabled &&
+      (event?.getWireType?.() ?? event?.getType?.()) === 'm.room.encrypted' &&
+      event.getSender?.() !== (adapter as any).userID;
+    if (isLiveEncrypted) {
+      const id: string = event.getId?.() ?? '';
+      let wait = id ? lateKeyWaits.get(id) : undefined;
+      if (!wait) {
+        wait = holdForLateRoomKey(event)
+          .catch((err) => log.warn('Matrix: late room key wait failed', { err }))
+          .finally(() => {
+            if (id) lateKeyWaits.delete(id);
+          });
+        if (id) lateKeyWaits.set(id, wait);
+      }
+      await wait;
+    }
+    return origOnTimelineEvent(event, room, toStartOfTimeline);
   };
 
   // Encrypted-attachment support. The vendored adapter's extractAttachments only
