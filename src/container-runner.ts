@@ -280,7 +280,9 @@ export function buildMounts(
   const claudeDir = path.join(DATA_DIR, 'v2-sessions', agentGroup.id, '.claude-shared');
   if (defaultSurfaces) {
     // Sync skill symlinks based on container.json selection before mounting.
-    syncSkillSymlinks(claudeDir, containerConfig);
+    // Pass the group dir so group-local skills (groups/<folder>/skills/*) are
+    // linked alongside the shared/selected set and shadow shared ones.
+    syncSkillSymlinks(claudeDir, containerConfig, path.resolve(GROUPS_DIR, agentGroup.folder));
 
     // Compose CLAUDE.md fresh every spawn from the shared base, enabled skill
     // fragments, and MCP server instructions. See `claude-md-compose.ts`.
@@ -368,7 +370,11 @@ export function buildMounts(
  * selection. Each symlink points to a container path (/app/skills/<name>)
  * so it's dangling on the host but valid inside the container.
  */
-function syncSkillSymlinks(claudeDir: string, containerConfig: import('./container-config.js').ContainerConfig): void {
+function syncSkillSymlinks(
+  claudeDir: string,
+  containerConfig: import('./container-config.js').ContainerConfig,
+  groupDir?: string,
+): void {
   const skillsDir = path.join(claudeDir, 'skills');
   if (!fs.existsSync(skillsDir)) {
     fs.mkdirSync(skillsDir, { recursive: true });
@@ -376,6 +382,19 @@ function syncSkillSymlinks(claudeDir: string, containerConfig: import('./contain
 
   const desired = selectedSkillNames(containerConfig);
   const desiredSet = new Set(desired);
+
+  const groupSkillsDir = groupDir ? path.join(groupDir, 'skills') : null;
+  const groupSkills: string[] =
+    groupSkillsDir && fs.existsSync(groupSkillsDir)
+      ? fs.readdirSync(groupSkillsDir).filter((e) => {
+          try {
+            return fs.statSync(path.join(groupSkillsDir, e)).isDirectory();
+          } catch {
+            return false;
+          }
+        })
+      : [];
+  const groupSkillSet = new Set(groupSkills);
 
   // Remove symlinks not in the desired set
   for (const entry of fs.readdirSync(skillsDir)) {
@@ -386,13 +405,36 @@ function syncSkillSymlinks(claudeDir: string, containerConfig: import('./contain
     } catch {
       continue;
     }
-    if (isSymlink && !desiredSet.has(entry)) {
+    if (isSymlink && !desiredSet.has(entry) && !groupSkillSet.has(entry)) {
       fs.unlinkSync(entryPath);
+    }
+  }
+
+  // Group-local skills (groups/<folder>/skills/*) are always linked — they
+  // are per-group by construction. Targets resolve inside the container via
+  // the /workspace/agent group-dir mount. Group skills shadow shared ones.
+  for (const skill of groupSkills) {
+    const linkPath = path.join(skillsDir, skill);
+    let cur: string | null = null;
+    try {
+      cur = fs.readlinkSync(linkPath);
+    } catch {
+      /* missing or not a symlink */
+    }
+    const target = `/workspace/agent/skills/${skill}`;
+    if (cur !== target) {
+      try {
+        fs.unlinkSync(linkPath);
+      } catch {
+        /* missing */
+      }
+      fs.symlinkSync(target, linkPath);
     }
   }
 
   // Create symlinks for desired skills (container path targets)
   for (const skill of desired) {
+    if (groupSkillSet.has(skill)) continue;
     const linkPath = path.join(skillsDir, skill);
     let exists = false;
     try {
