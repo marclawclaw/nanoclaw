@@ -456,12 +456,21 @@ function formatAttachments(attachments: any[] | undefined): string {
     const type = String(a.type || 'file');
     const localPath = a.localPath ? `/workspace/${a.localPath}` : '';
     const url = a.url || '';
+    let line: string;
     if (localPath) {
-      return `[${escapeXml(type)}: ${escapeXml(name)} — saved to ${escapeXml(localPath)}]`;
+      line = `[${escapeXml(type)}: ${escapeXml(name)} — saved to ${escapeXml(localPath)}]`;
+    } else {
+      line = url
+        ? `[${escapeXml(type)}: ${escapeXml(name)} (${escapeXml(url)})]`
+        : `[${escapeXml(type)}: ${escapeXml(name)}]`;
     }
-    return url
-      ? `[${escapeXml(type)}: ${escapeXml(name)} (${escapeXml(url)})]`
-      : `[${escapeXml(type)}: ${escapeXml(name)}]`;
+    // Voice messages: transcript added by voice-transcription.ts (local addition).
+    if (typeof a.transcript === 'string') {
+      line += `\n<voice_transcript>${escapeXml(a.transcript)}</voice_transcript>`;
+    } else if (typeof a.transcriptError === 'string') {
+      line += `\n[voice transcript unavailable: ${escapeXml(a.transcriptError)}]`;
+    }
+    return line;
   });
   return '\n' + parts.join('\n');
 }
