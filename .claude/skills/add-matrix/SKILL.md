@@ -22,6 +22,8 @@ Fetch the `channels` branch and copy the Matrix adapter into `src/channels/`
 
 ```nc:copy from-branch:channels
 src/channels/matrix.ts
+src/channels/matrix-late-keys.ts
+src/channels/matrix-late-keys.test.ts
 src/channels/matrix-registration.test.ts
 ```
 
