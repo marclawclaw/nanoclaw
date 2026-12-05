@@ -10,10 +10,10 @@ Delete the self-registration import from `src/channels/index.ts` (skip if alread
 import './matrix.js';
 ```
 
-Then delete the copied adapter and its registration test:
+Then delete the copied adapter, its helper and their tests:
 
 ```bash
-rm -f src/channels/matrix.ts src/channels/matrix-registration.test.ts
+rm -f src/channels/matrix.ts src/channels/matrix-late-keys.ts src/channels/matrix-late-keys.test.ts src/channels/matrix-registration.test.ts
 ```
 
 ## 2. Remove credentials
