@@ -32,6 +32,7 @@
     "@whiskeysockets/baileys": "7.0.0-rc14",
     "agent-browser": "0.27.1",
     "chat-adapter-imessage": "0.1.1",
+    "fake-indexeddb": "6.2.8",
     "mcp-remote": "0.1.38",
     "opencode-ai": "1.18.25",
     "pino": "9.6.0",
@@ -206,6 +207,12 @@
       "version": "0.1.1",
       "sources": [
         ".claude/skills/add-imessage/SKILL.md nc:dep when:backend=local"
+      ]
+    },
+    "fake-indexeddb": {
+      "version": "6.2.8",
+      "sources": [
+        ".claude/skills/add-matrix/SKILL.md nc:dep"
       ]
     },
     "mcp-remote": {
