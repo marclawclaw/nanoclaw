@@ -29,6 +29,7 @@ import { log } from '../log.js';
 import { readEnvFile } from '../env.js';
 import type { ChannelDefaults } from './adapter.js';
 import { persistCryptoStore, restoreCryptoStore } from './matrix-idb-persist.js';
+import { wrapWithEncryptOrRefuse } from './matrix-encrypt-or-refuse.js';
 import { createChatSdkBridge } from './chat-sdk-bridge.js';
 import { registerChannelAdapter } from './channel-registry.js';
 
@@ -187,7 +188,7 @@ registerChannelAdapter('matrix', {
       process.env.MATRIX_INVITE_AUTOJOIN = 'true';
     }
 
-    const matrixAdapter = wrapWithDmResolution(createMatrixAdapter());
+    const matrixAdapter = wrapWithDmResolution(wrapWithEncryptOrRefuse(createMatrixAdapter()));
     const bridge = createChatSdkBridge({
       adapter: matrixAdapter,
       concurrency: 'concurrent',
