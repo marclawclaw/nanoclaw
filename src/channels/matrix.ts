@@ -31,6 +31,7 @@ import type { ChannelDefaults } from './adapter.js';
 import { persistCryptoStore, restoreCryptoStore } from './matrix-idb-persist.js';
 import { createChatSdkBridge } from './chat-sdk-bridge.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import { wrapWithLateRoomKeyHold } from './matrix-late-keys.js';
 
 /**
  * Assumes a dedicated bot account on a homeserver (the common install).
@@ -187,7 +188,7 @@ registerChannelAdapter('matrix', {
       process.env.MATRIX_INVITE_AUTOJOIN = 'true';
     }
 
-    const matrixAdapter = wrapWithDmResolution(createMatrixAdapter());
+    const matrixAdapter = wrapWithLateRoomKeyHold(wrapWithDmResolution(createMatrixAdapter()));
     const bridge = createChatSdkBridge({
       adapter: matrixAdapter,
       concurrency: 'concurrent',
