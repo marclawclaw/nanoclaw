@@ -12,12 +12,23 @@
  *   MATRIX_INVITE_AUTOJOIN_ALLOWLIST — comma-separated user IDs allowed to invite
  *   MATRIX_RECOVERY_KEY         — enable E2EE cross-signing
  *   MATRIX_DEVICE_ID            — stable device ID across restarts
+ *
+ * E2EE state is durable: the crypto store is snapshotted to
+ * data/matrix-crypto-store/crypto-idb.sqlite (see matrix-idb-persist.ts).
  */
+// An in-memory IndexedDB for matrix-sdk-crypto-wasm, which has no store on
+// Node otherwise. Must load before the adapter initialises crypto;
+// matrix-idb-persist.ts makes it durable across restarts.
+import 'fake-indexeddb/auto';
+import path from 'path';
+
 import { createMatrixAdapter } from '@beeper/chat-adapter-matrix';
 
+import { DATA_DIR } from '../config.js';
 import { log } from '../log.js';
 import { readEnvFile } from '../env.js';
 import type { ChannelDefaults } from './adapter.js';
+import { persistCryptoStore, restoreCryptoStore } from './matrix-idb-persist.js';
 import { createChatSdkBridge } from './chat-sdk-bridge.js';
 import { registerChannelAdapter } from './channel-registry.js';
 
@@ -32,6 +43,10 @@ const MATRIX_DEFAULTS: ChannelDefaults = {
   group: { engageMode: 'mention', threads: false, unknownSenderPolicy: 'request_approval' },
   mentions: 'platform',
 };
+
+/** Where the crypto store snapshot lives. Deleting it means a new device identity. */
+const MATRIX_CRYPTO_STORE_PATH = path.join(DATA_DIR, 'matrix-crypto-store');
+const CRYPTO_PERSIST_INTERVAL_MS = 60_000;
 
 const ENV_KEYS = [
   'MATRIX_BASE_URL',
@@ -180,12 +195,24 @@ registerChannelAdapter('matrix', {
       defaults: MATRIX_DEFAULTS,
     });
 
+    const persistCrypto = (when: string): Promise<void> =>
+      persistCryptoStore(MATRIX_CRYPTO_STORE_PATH).catch((err) =>
+        log.warn('Matrix crypto store persist failed', { when, err }),
+      );
+    let persistTimer: ReturnType<typeof setInterval> | null = null;
+
     // Matrix user IDs contain ":" (e.g. "@user:matrix.org") which the shared
     // permissions module interprets as already-prefixed. Wrap onInbound to
     // ensure senderId always carries the "matrix:" channel prefix so user
     // records match between init-first-agent and inbound routing.
     const origSetup = bridge.setup.bind(bridge);
     bridge.setup = async (hostConfig) => {
+      // Load the persisted crypto store BEFORE the adapter initialises crypto
+      // (origSetup → initRustCrypto reads IndexedDB). A failed restore stops
+      // setup: carrying on would mint a new Olm account under the stored
+      // device ID and later overwrite the good snapshot with it.
+      await restoreCryptoStore(MATRIX_CRYPTO_STORE_PATH);
+
       const origOnInbound = hostConfig.onInbound.bind(hostConfig);
       await origSetup({
         ...hostConfig,
@@ -200,6 +227,15 @@ registerChannelAdapter('matrix', {
         },
       });
 
+      // Crypto is initialised now. Persist right away (a brand-new account is
+      // saved before its one-time keys go out), then every minute, so uploaded
+      // one-time keys and new Megolm sessions survive a restart.
+      await persistCrypto('setup');
+      if (!persistTimer) {
+        persistTimer = setInterval(() => void persistCrypto('interval'), CRYPTO_PERSIST_INTERVAL_MS);
+        persistTimer.unref?.();
+      }
+
       // Wait for Matrix sync to reach PREPARED state before returning from setup.
       // Without this, the host's delivery poll and sweep timer start immediately
       // and can starve the SDK's sync generator microtask queue, blocking
@@ -209,6 +245,7 @@ registerChannelAdapter('matrix', {
           if ((matrixAdapter as unknown as { liveSyncReady?: boolean }).liveSyncReady) {
             log.info('Matrix sync ready');
             clearInterval(check);
+            void persistCrypto('sync-ready');
             resolve();
           }
         }, 500);
@@ -217,6 +254,16 @@ registerChannelAdapter('matrix', {
           resolve();
         }, 30_000);
       });
+    };
+
+    // Final flush on shutdown, before the client stops, so keys uploaded since
+    // the last tick are on disk. The host awaits teardown before exiting.
+    const origTeardown = bridge.teardown.bind(bridge);
+    bridge.teardown = async () => {
+      if (persistTimer) clearInterval(persistTimer);
+      persistTimer = null;
+      await persistCrypto('teardown');
+      await origTeardown();
     };
 
     return bridge;
