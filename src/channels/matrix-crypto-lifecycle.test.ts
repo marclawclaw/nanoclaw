@@ -35,6 +35,7 @@ vi.mock('@beeper/chat-adapter-matrix', () => ({
   createMatrixAdapter: () => ({
     liveSyncReady: true,
     postMessage: async () => undefined,
+    editMessage: async () => undefined,
     startTyping: async () => undefined,
     channelIdFromThreadId: (t: string) => t,
     decodeThreadId: () => ({ roomID: '!room:example.org' }),

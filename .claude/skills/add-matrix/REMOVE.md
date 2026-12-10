@@ -22,6 +22,12 @@ And the crypto store snapshot module and its tests:
 rm -f src/channels/matrix-idb-persist.ts src/channels/matrix-idb-persist.test.ts src/channels/matrix-crypto-lifecycle.test.ts
 ```
 
+And the encrypt-or-refuse guard and its test:
+
+```bash
+rm -f src/channels/matrix-encrypt-or-refuse.ts src/channels/matrix-encrypt-or-refuse.test.ts
+```
+
 ## 2. Remove credentials
 
 Remove the Matrix env vars apply set — `MATRIX_BASE_URL`, `MATRIX_USER_ID`, `MATRIX_BOT_USERNAME`, and whichever auth path you chose (`MATRIX_USERNAME` + `MATRIX_PASSWORD`, or `MATRIX_ACCESS_TOKEN`) — from `.env`.
