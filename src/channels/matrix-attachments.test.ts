@@ -1,15 +1,11 @@
-/**
- * Encrypted Matrix attachments, through the real @beeper/chat-adapter-matrix
- * parseMessage and the real Chat SDK bridge. Only the client and fetch are stubs.
- */
 import { createCipheriv, createHash, randomBytes } from 'crypto';
 
-import { createMatrixAdapter } from '@beeper/chat-adapter-matrix';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { log } from '../log.js';
 import type { ChannelSetup, InboundMessage } from './adapter.js';
 import { createChatSdkBridge } from './chat-sdk-bridge.js';
+import './matrix.js';
 import { decryptMatrixAttachment, parseEncryptedFile, wrapWithEncryptedAttachments } from './matrix-attachments.js';
 
 vi.mock('../webhook-server.js', () => ({ registerWebhookAdapter: vi.fn() }));
@@ -19,9 +15,32 @@ vi.mock('../log.js', () => ({
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- malformed events and adapter internals */
 
+const wiring = vi.hoisted(() => ({ factory: (): unknown => undefined, adapter: undefined as any }));
+vi.mock('../env.js', () => ({
+  readEnvFile: () => ({
+    MATRIX_BASE_URL: 'https://hs.example.org',
+    MATRIX_ACCESS_TOKEN: 'bot-token',
+    MATRIX_USER_ID: '@bot:example.org',
+  }),
+}));
+vi.mock('./channel-registry.js', () => ({
+  registerChannelAdapter: (_name: string, reg: { factory: () => unknown }) => {
+    wiring.factory = reg.factory;
+  },
+}));
+vi.mock('./chat-sdk-bridge.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./chat-sdk-bridge.js')>();
+  return {
+    ...actual,
+    createChatSdkBridge: (opts: Parameters<typeof actual.createChatSdkBridge>[0]) => {
+      wiring.adapter = opts.adapter;
+      return actual.createChatSdkBridge(opts);
+    },
+  };
+});
+
 const PLAINTEXT = Buffer.from('the quick brown fox '.repeat(50));
 
-/** Encrypt the way a Matrix client does: unpadded base64, hash over the ciphertext. */
 function encryptedImage(plaintext = PLAINTEXT): { content: any; ciphertext: Buffer } {
   const key = randomBytes(32);
   const iv = Buffer.concat([randomBytes(8), Buffer.alloc(8)]);
@@ -45,17 +64,16 @@ function encryptedImage(plaintext = PLAINTEXT): { content: any; ciphertext: Buff
   };
 }
 
+/** The adapter as matrix.ts builds it. */
 function makeAdapter(): any {
-  const adapter = createMatrixAdapter({
-    baseURL: 'https://hs.example.org',
-    auth: { type: 'accessToken', accessToken: 'bot-token', userID: '@bot:example.org' },
-  }) as any;
+  wiring.factory();
+  const { adapter } = wiring;
   adapter.client = {
     getAccessToken: () => 'bot-token',
     getRoom: () => null,
     mxcUrlToHttp: (url: string) => url.replace('mxc://', 'https://hs.example.org/_matrix/client/v1/media/download/'),
   };
-  return wrapWithEncryptedAttachments(adapter);
+  return adapter;
 }
 
 function rawEvent(content: unknown): any {
@@ -124,6 +142,14 @@ describe('parseEncryptedFile / decryptMatrixAttachment', () => {
     mutate(content.file);
     expect(() => parseEncryptedFile(content.file)).toThrow(error);
   });
+
+  it('keeps a malformed key out of the error, which reaches the logs', () => {
+    const { content } = encryptedImage();
+    content.file.key.k += 'AAAA';
+    expect(() => parseEncryptedFile(content.file)).toThrow(
+      expect.objectContaining({ message: expect.not.stringContaining(content.file.key.k) }),
+    );
+  });
 });
 
 describe('wrapWithEncryptedAttachments', () => {
@@ -147,6 +173,16 @@ describe('wrapWithEncryptedAttachments', () => {
       'https://hs.example.org/_matrix/client/v1/media/download/example.org/cipher',
       { headers: { Authorization: 'Bearer bot-token' } },
     );
+  });
+
+  it('names a captioned file after its filename, not its caption', () => {
+    const { content } = encryptedImage();
+    const caption = 'does this look right? '.repeat(20);
+    const { text, attachments } = makeAdapter().parseMessage(
+      rawEvent({ ...content, body: caption, filename: 'IMG_1.png' }),
+    );
+    expect(attachments[0].name).toBe('IMG_1.png');
+    expect(text.trim()).toBe(caption.trim());
   });
 
   it('leaves plaintext attachments and text messages to the adapter', async () => {
