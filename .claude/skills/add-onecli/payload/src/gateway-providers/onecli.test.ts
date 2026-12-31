@@ -781,7 +781,7 @@ describe('OneCLI gateway package', () => {
       });
     });
 
-    it('follows the key the gateway injects: recorded, then the vault one, then the lowest id', async () => {
+    it('follows the key a gateway before 3.5 injects: recorded, then the vault one, then the lowest id', async () => {
       secrets(key('sec-b', 'oauth'), key('sec-a', 'api-key'), key('sec-0org', 'api-key', 'organization'));
       await expect(claudeAuthEnv('claude', 'vault1', ADAPTER_DATA, '')).resolves.toEqual({
         ANTHROPIC_API_KEY: 'placeholder',
