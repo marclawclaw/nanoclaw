@@ -38,11 +38,9 @@
  * failed send and then gives up on it, so a message is lost rather than leaked.
  * Typing notifications, reactions and redactions are not wrapped: the spec
  * sends them unencrypted in encrypted rooms too.
- *
- * Files are encrypted before they are uploaded (matrix-encrypted-uploads.ts).
  */
 import { log } from '../log.js';
-import { carriesFiles, encryptedUploads } from './matrix-encrypted-uploads.js';
+import { carriesFiles, hookEncryptedUploads } from './matrix-encrypted-uploads.js';
 
 const ENCRYPTION_EVENT = 'm.room.encryption';
 
@@ -177,7 +175,6 @@ export function wrapWithEncryptOrRefuse<T extends EncryptOrRefuseAdapter>(adapte
     log.info('Matrix: set up room encryption on demand', { roomID });
   }
 
-  /** Resolves to whether the room is encrypted; throws to refuse the send. */
   async function check(threadId: string): Promise<boolean> {
     let roomID: string;
     try {
@@ -215,11 +212,12 @@ export function wrapWithEncryptOrRefuse<T extends EncryptOrRefuseAdapter>(adapte
 
   const sends: EncryptOrRefuseAdapter = adapter;
   const origPostMessage = sends.postMessage.bind(adapter);
-  const withEncryptedUploads = encryptedUploads(adapter);
+  const withEncryptedUploads = hookEncryptedUploads(adapter);
   const origEditMessage = sends.editMessage.bind(adapter);
 
   sends.postMessage = async (threadId, ...rest) => {
-    if (!(await check(threadId)) || !carriesFiles(rest[0])) return origPostMessage(threadId, ...rest);
+    const encrypted = await check(threadId);
+    if (!encrypted || !carriesFiles(rest[0])) return origPostMessage(threadId, ...rest);
     if (!withEncryptedUploads) {
       refuse(adapter.decodeThreadId(threadId).roomID, 'cannot encrypt its files (Matrix adapter changed?)');
     }

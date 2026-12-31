@@ -9,13 +9,11 @@
  *
  * The adapter builds a message's contents (toRoomMessageContents) without
  * knowing the room, so the send runs in an async scope that marks it as going to
- * an encrypted room. In that scope the adapter's own collectUploads still reads
- * the files, but this module encrypts and uploads them.
+ * an encrypted room.
  */
 import { AsyncLocalStorage } from 'async_hooks';
 import { createCipheriv, createHash, randomBytes } from 'crypto';
 
-/** What the adapter's collectUploads returns for each file. */
 interface Upload {
   data: Blob | ArrayBuffer | Uint8Array;
   fileName: string;
@@ -25,7 +23,14 @@ interface Upload {
 
 type RoomMessageContent = Record<string, unknown>;
 
-/** The private adapter methods this module uses or overrides. */
+interface EncryptedFile {
+  v: 'v2';
+  url: string;
+  key: { kty: 'oct'; alg: 'A256CTR'; ext: true; key_ops: string[]; k: string };
+  iv: string;
+  hashes: { sha256: string };
+}
+
 interface UploadAdapterInternals {
   toRoomMessageContents(message: unknown): Promise<RoomMessageContent[]>;
   collectUploads(message: unknown, attachments: unknown[]): Promise<Upload[]>;
@@ -38,8 +43,7 @@ function base64(bytes: Buffer): string {
   return bytes.toString('base64').replace(/=+$/, '');
 }
 
-/** Encrypt a file as the spec's EncryptedFile, minus the URL it gets on upload. */
-export function encryptMatrixFile(plaintext: Uint8Array): { ciphertext: Buffer; file: RoomMessageContent } {
+export function encryptMatrixFile(plaintext: Uint8Array): { ciphertext: Buffer; file: Omit<EncryptedFile, 'url'> } {
   const key = randomBytes(32);
   // The low 64 bits are the block counter: clients differ on whether it carries over.
   const iv = Buffer.concat([randomBytes(8), Buffer.alloc(8)]);
@@ -61,19 +65,13 @@ async function toBytes(data: Upload['data']): Promise<Uint8Array> {
   return new Uint8Array(data instanceof Blob ? await data.arrayBuffer() : data);
 }
 
-/** Whether the adapter could find something to upload in this message. */
 export function carriesFiles(message: unknown): boolean {
   if (typeof message !== 'object' || message === null) return false;
   const { files, attachments } = message as { files?: unknown; attachments?: unknown };
   return [files, attachments].some((list) => Array.isArray(list) && list.length > 0);
 }
 
-/**
- * Prepare the adapter and return a function that runs a send with its uploads
- * encrypted. Returns null when the adapter lacks the methods this relies on: the
- * caller must then refuse to send files into an encrypted room.
- */
-export function encryptedUploads(adapter: object): (<T>(send: () => Promise<T>) => Promise<T>) | null {
+export function hookEncryptedUploads(adapter: object): (<T>(send: () => Promise<T>) => Promise<T>) | null {
   const internals = adapter as UploadAdapterInternals;
   if (
     typeof internals.toRoomMessageContents !== 'function' ||
@@ -84,7 +82,6 @@ export function encryptedUploads(adapter: object): (<T>(send: () => Promise<T>) 
   }
   const origContents = internals.toRoomMessageContents.bind(adapter);
   const origCollect = internals.collectUploads.bind(adapter);
-  // Set while a send to an encrypted room runs; collects that message's files.
   const scope = new AsyncLocalStorage<Upload[]>();
 
   internals.collectUploads = async (message, attachments) => {
@@ -92,7 +89,7 @@ export function encryptedUploads(adapter: object): (<T>(send: () => Promise<T>) 
     const held = scope.getStore();
     if (!held) return uploads;
     held.push(...uploads);
-    return []; // nothing left for the adapter to upload in the clear
+    return [];
   };
 
   internals.toRoomMessageContents = async (message) => {
@@ -101,7 +98,6 @@ export function encryptedUploads(adapter: object): (<T>(send: () => Promise<T>) 
     const encrypted = await Promise.all(
       held.map(async ({ data, fileName, info, msgtype }) => {
         const { ciphertext, file } = encryptMatrixFile(await toBytes(data));
-        // The real name and type go in the encrypted event only.
         const { content_uri } = await internals
           .requireClient()
           .uploadContent(ciphertext, { type: 'application/octet-stream', includeFilename: false });

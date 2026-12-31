@@ -1,8 +1,3 @@
-/**
- * Files the bot sends, through the real @beeper/chat-adapter-matrix with the
- * encrypt-or-refuse guard. The Matrix client is a stub that records what the
- * homeserver would get: uploads, and room events before Megolm encryption.
- */
 import { createDecipheriv, createHash } from 'crypto';
 
 import { createMatrixAdapter } from '@beeper/chat-adapter-matrix';
@@ -58,7 +53,6 @@ function bot(uploadContent?: () => Promise<never>) {
   return { adapter, uploads, events };
 }
 
-/** Decrypt as a receiving client does: check the hash, then AES-256-CTR. */
 function decrypt(ciphertext: Buffer, file: any): Buffer {
   const hash = createHash('sha256').update(ciphertext).digest('base64').replace(/=+$/, '');
   expect(file.hashes.sha256).toBe(hash);
@@ -109,6 +103,15 @@ describe('files sent to an encrypted room', () => {
       expect(decrypt(upload.data, content.file)).toEqual(PLAINTEXT);
     }
     expect(new Set(events.map((e) => e.content.file.key.k)).size).toBe(3);
+  });
+
+  it('encrypts a message that has attachments but no files', async () => {
+    const { adapter, uploads, events } = bot();
+    await wrapWithEncryptOrRefuse(adapter).postMessage(tid(SECRET), {
+      markdown: '',
+      attachments: [{ type: 'file', name: 'a.txt', data: PLAINTEXT }],
+    });
+    expect(decrypt(uploads[0].data, events[0].content.file)).toEqual(PLAINTEXT);
   });
 
   it('sends nothing when the upload fails', async () => {
