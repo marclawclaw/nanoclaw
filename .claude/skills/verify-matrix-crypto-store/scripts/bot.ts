@@ -13,6 +13,8 @@ import { createRequire } from 'module';
 import path from 'path';
 import { pathToFileURL } from 'url';
 
+import { ROOM } from './alice.js';
+
 const repo = process.argv[2]!;
 const src = (file: string) => pathToFileURL(path.join(repo, 'src', file)).href;
 
@@ -72,6 +74,17 @@ async function slowNextPersist(): Promise<void> {
 }
 
 process.on('message', async (m) => {
+  if (typeof m === 'object' && m && 'say' in m) {
+    const [bot] = registry.getActiveAdapters();
+    await bot.deliver(`matrix:${encodeURIComponent(ROOM)}`, null, { kind: 'chat', content: { text: m.say } });
+    return;
+  }
+  if (m === 'save') {
+    const { persistCryptoStore } = await import(src('channels/matrix-idb-persist.ts'));
+    await persistCryptoStore(path.dirname(snapshot));
+    process.send!({ saved: true });
+    return;
+  }
   if (m !== 'stop' && m !== 'stop-slowly') return;
   if (m === 'stop-slowly') await slowNextPersist();
   const atRequest = lastWrite();
@@ -87,7 +100,9 @@ process.on('message', async (m) => {
 });
 
 await registry.initChannelAdapters(() => ({
-  onInbound: () => {},
+  onInbound: (_platformId: string, _threadId: string | null, message: any) => {
+    process.send!({ heard: JSON.stringify(message.content) });
+  },
   onInboundEvent: () => {},
   onMetadata: () => {},
   onAction: () => {},

@@ -1,10 +1,11 @@
 /**
  * Watches the real persistCryptoStore / restoreCryptoStore
  * (src/channels/matrix-idb-persist.ts) do their work on a small store shaped
- * like the Rust one, and reports three facts the model needs:
+ * like the Rust one, and reports four facts the model needs:
  *
  *   AtomicWrite        a kill between any two SQLite statements leaves the old
  *                      or the new snapshot, never something in between
+ *   ReadsAtOnce        a persist sees every store at the same moment
  *   AccountReadFirst   a key that moves from the account to a session while a
  *                      persist is reading is in the snapshot at least once
  *   OnePersistAtATime  a second persist starts only after the first is done
@@ -22,6 +23,7 @@ const STORES = ['core', 'inbound_group_sessions3', 'olm_hashes', 'session', 'tra
 
 export interface PersistFacts {
   AtomicWrite: boolean;
+  ReadsAtOnce: boolean;
   AccountReadFirst: boolean;
   OnePersistAtATime: boolean;
 }
@@ -93,15 +95,17 @@ export async function probePersist(repo: string): Promise<PersistFacts> {
     Database.prototype.prepare = function (sql: string) {
       const stmt = prepare.call(this, sql);
       return new Proxy(stmt, {
-        get: (target, prop) =>
-          prop === 'run'
-            ? (...args: unknown[]) => {
-                copy();
-                const result = target.run(...args);
-                copy();
-                return result;
-              }
-            : Reflect.get(target, prop),
+        get(target, prop) {
+          const value = Reflect.get(target, prop);
+          if (typeof value !== 'function') return value;
+          if (prop !== 'run') return value.bind(target);
+          return (...args: unknown[]) => {
+            copy();
+            const result = target.run(...args);
+            copy();
+            return result;
+          };
+        },
       });
     };
     Database.prototype.exec = function (sql: string) {
@@ -138,7 +142,9 @@ export async function probePersist(repo: string): Promise<PersistFacts> {
       if (!isDeepStrictEqual(await onDisk(dir), after)) throw new Error('probe: the snapshot differs from the store');
     }
 
-    // AccountReadFirst: move the key just before the persist's nth read.
+    // Move a key from the account to a session, and bring in a room key, in one
+    // transaction just before the persist's nth read.
+    let ReadsAtOnce = true;
     let AccountReadFirst = true;
     const DB = g.IDBDatabase.prototype;
     const { transaction } = DB;
@@ -150,8 +156,9 @@ export async function probePersist(repo: string): Promise<PersistFacts> {
       reads = 0;
       DB.transaction = function (...args: unknown[]) {
         if (this !== mover && ++reads === nth) {
-          const tx = transaction.call(mover, ['core', 'session'], 'readwrite');
+          const tx = transaction.call(mover, ['core', 'inbound_group_sessions3', 'session'], 'readwrite');
           tx.objectStore('core').put({ version: 1, keys: [] }, 'account');
+          tx.objectStore('inbound_group_sessions3').put({ from: 'k0' }, 'k0');
           tx.objectStore('session').put({ from: 'k0' }, 'k0');
         }
         return transaction.apply(this, args);
@@ -163,7 +170,13 @@ export async function probePersist(repo: string): Promise<PersistFacts> {
         mover.close();
       }
       const found = await onDisk(target);
-      if (found.core!.account.keys.length === 0 && !found.session!.k0) AccountReadFirst = false;
+      const [account, room, session] = [
+        found.core!.account.keys.length === 0,
+        !!found.inbound_group_sessions3!.k0,
+        !!found.session!.k0,
+      ];
+      if (account !== room || room !== session) ReadsAtOnce = false;
+      if (account && !session) AccountReadFirst = false;
     }
 
     // OnePersistAtATime: hold up the first persist and see if the second starts.
@@ -184,7 +197,7 @@ export async function probePersist(repo: string): Promise<PersistFacts> {
     release();
     await Promise.all(both);
 
-    return { AtomicWrite, AccountReadFirst, OnePersistAtATime };
+    return { AtomicWrite, ReadsAtOnce, AccountReadFirst, OnePersistAtATime };
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
