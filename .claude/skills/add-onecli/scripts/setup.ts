@@ -882,9 +882,6 @@ export async function run(args: string[]): Promise<void> {
   writeEnvOnecliUrl(url);
   writeEnvVar('ONECLI_CONSOLE_URL', dashboard);
   writeEnvVar('ONECLI_API_KEY', apiKey);
-  writeEnvVar('ONECLI_VAULT_ID', vault.id);
-  log.info('Wrote the OneCLI settings to .env', { url, vault: vault.id });
-
   const upgrade =
     vault.how === 'upgraded'
       ? {
@@ -892,6 +889,10 @@ export async function run(args: string[]): Promise<void> {
           allowed: await allowModelKeys(client, vault.id, dataDir()),
         }
       : undefined;
+  // Last: a saved vault would make the next run skip an upgrade that stopped above.
+  writeEnvVar('ONECLI_VAULT_ID', vault.id);
+  log.info('Wrote the OneCLI settings to .env', { url, vault: vault.id });
+
   const asking = upgrade ? await askingServices(client, vault.id) : [];
   const cliHint = ensureCli();
 
