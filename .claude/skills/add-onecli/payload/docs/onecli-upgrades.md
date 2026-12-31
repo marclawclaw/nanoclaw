@@ -4,7 +4,7 @@ NanoClaw talks to the OneCLI gateway (credential vault + egress proxy) through `
 
 There is deliberately **no runtime version check, and setup does not migrate the gateway for you**: the gateway is a separate out-of-band component, and the migrator is your coding agent running `/update-nanoclaw`. Release notes that move the `onecli-gateway` pin carry a `[BREAKING]` line, which stops the update until this doc has been followed. (Setup reuses a 3.x OneCLI it finds as it is, stops with `gateway_upgrade_required` on OneCLI 1.x or 2.x and points at this doc, but never upgrades it.) Run the steps below verbatim.
 
-**Supported version: the pin (today 3.3.1) and later 3.x releases.** This integration uses agent sessions and vaults, which OneCLI added in 3.0. Never rerun the upstream installer (`curl … onecli.sh/install | sh`) without `ONECLI_VERSION` set to the pin: without it, the installer installs the newest release.
+**Supported version: the pin (today 3.5.1) and later 3.x releases.** This integration uses agent sessions and vaults, which OneCLI added in 3.0. Never rerun the upstream installer (`curl … onecli.sh/install | sh`) without `ONECLI_VERSION` set to the pin: without it, the installer installs the newest release.
 
 ## 1. Detect
 
@@ -87,7 +87,7 @@ On the OneCLI host, install the pin:
 curl --proto '=https' -fsSL https://onecli.sh/install | ONECLI_VERSION=<onecli-gateway pin from .claude/skills/add-onecli/versions.json> sh
 ```
 
-The installer takes its version from the `sh` side of the pipe. `ONECLI_VERSION=3.3.1 curl … | sh` gives the version to `curl` instead, and installs the newest release.
+The installer takes its version from the `sh` side of the pipe. `ONECLI_VERSION=3.5.1 curl … | sh` gives the version to `curl` instead, and installs the newest release.
 
 It replaces the 1.x container and keeps the database and data volumes. A 1.x database needs a one-time move to vaults that only 3.1.0 makes, so the installer runs 3.1.0 and its vault move first (`Moving it to vaults with 3.1.0 first...`, then `Vaults moved.`), gives the gateway the certificate files 1.x wrote, and then installs the pin. A warning that the gateway cache flush did not reach the gateway is expected during the move. It must end with `OneCLI is running!` and exit 0. If it stops before that for another reason, run the same command again.
 
@@ -96,7 +96,7 @@ If it stops with `The vault move did not finish`, the lines above that error say
 Then save the pin in `~/.onecli/.env`. Docker Compose reads it on every later command there, and the installer does not save it: a 1.x install still has `ONECLI_VERSION=1.45.0` there, which the 3.x compose file cannot pull. This keeps the file's other settings and its permissions, and stops without touching the file when the value is not a version:
 
 ```bash
-cd ~/.onecli && (umask 077 && P=<onecli-gateway pin from .claude/skills/add-onecli/versions.json> && { printf '%s\n' "$P" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || { echo "Not saved: '$P' is not a version like 3.3.1" >&2; exit 1; }; } && touch .env && { grep -v '^[[:space:]]*ONECLI_VERSION[[:space:]]*=' .env; echo "ONECLI_VERSION=$P"; } > .env.new && cat .env.new > .env && rm .env.new)
+cd ~/.onecli && (umask 077 && P=<onecli-gateway pin from .claude/skills/add-onecli/versions.json> && { printf '%s\n' "$P" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || { echo "Not saved: '$P' is not a version like 3.5.1" >&2; exit 1; }; } && touch .env && { grep -v '^[[:space:]]*ONECLI_VERSION[[:space:]]*=' .env; echo "ONECLI_VERSION=$P"; } > .env.new && cat .env.new > .env && rm .env.new)
 ```
 
 Then `cd ~/.onecli && env -u ONECLI_VERSION docker compose config --images` must list `ghcr.io/onecli/onecli-api:<pin>` and its siblings, never `latest`.

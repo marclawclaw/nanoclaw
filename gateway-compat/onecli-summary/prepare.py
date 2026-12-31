@@ -1,9 +1,10 @@
 """Download checksum-pinned OneCLI sources; select its pure app registry unchanged.
 
-The summary crate is used verbatim (sources and upstream tests). From the apps
-crate only the pure registry declarations and host/path lookup functions are
-kept, plus inject's pure path matcher they call; OAuth, credential injection
-and network code are excluded.
+The summary crate is used verbatim (sources and upstream tests), and so are the
+git and json modules it reads from the common crate. From the apps crate only
+the pure registry declarations, its GitHub path reader and the host/path lookup
+functions are kept, plus inject's pure path matcher they call; OAuth, credential
+injection and network code are excluded.
 """
 import hashlib, json, pathlib, re, urllib.request
 root=pathlib.Path(__file__).resolve().parent
@@ -34,7 +35,8 @@ def write(name,text):
     target=root/'crates'/name;target.parent.mkdir(parents=True,exist_ok=True);target.write_text(text)
 
 for name in manifest['files']:
-    if name.startswith('summary/'): write(name,fetch(name))
+    if name.startswith(('summary/','common/')) or name=='apps/src/github.rs': write(name,fetch(name))
+write('common/src/lib.rs','pub mod git;\npub mod json;\n')
 
 apps=fetch('apps/src/lib.rs')
 prefix=apps[:apps.index('// ── Public API')]
