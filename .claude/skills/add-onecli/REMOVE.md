@@ -3,7 +3,7 @@
 Use NanoClaw's journal-derived skill removal first. Then end only the OneCLI agent sessions this NanoClaw install started (their ids are in `data/onecli/sessions.json`), before removing `ONECLI_URL`, `ONECLI_API_KEY` and `ONECLI_VAULT_ID` from `.env`:
 
 ```bash
-pnpm exec tsx .claude/skills/add-onecli/scripts/onecli.ts sessions end <session-id>
+pnpm exec tsx .claude/skills/add-onecli/scripts/onecli.ts sessions end <session-id> --yes
 ```
 
 Then revoke the key setup made (`NanoClaw (<host> …)`) in the OneCLI dashboard under Settings > API keys.
