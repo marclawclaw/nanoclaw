@@ -434,19 +434,28 @@ describe('backend authentication changes', () => {
     expect(fixture.writes).toEqual([]);
   });
 
-  it.each(['fixture-key', ''])('confirms a local host change and preserves its granted ID (key: %s)', async (key) => {
+  it('confirms a local host change and preserves its granted ID', async () => {
     fixture.backend = 'local';
     fixture.existing = true;
     fixture.oldHost = 'previous.example';
-    fixture.key = key;
+    fixture.key = 'fixture-key';
     await runOpenCodeAuthStep();
     expect(fixture.hostConfirmations).toBe(1);
     expect(fixture.vaultUrls.at(-1)).toMatch(/\/granted-id$/);
     const patch = JSON.parse(fixture.requests.at(-1)!.body as string);
     expect(patch.hostPattern).toBe('models.example');
-    if (key) expect(patch.value).toBe(key);
-    else expect(patch).not.toHaveProperty('value');
+    expect(patch.value).toBe('fixture-key');
     expect(fixture.writes).toContainEqual(['OPENCODE_BASE_URL', fixture.baseUrl]);
+  });
+
+  it('refuses a blank key on a host change and leaves the old host unchanged', async () => {
+    fixture.backend = 'local';
+    fixture.existing = true;
+    fixture.oldHost = 'previous.example';
+    fixture.key = '';
+    await expect(runOpenCodeAuthStep()).rejects.toThrow('An API key is required');
+    expect(fixture.requests.every((request) => request.method === 'GET')).toBe(true);
+    expect(fixture.writes).toEqual([]);
   });
 
   it('can move a local OpenAI credential back to the native OpenAI endpoint', async () => {
