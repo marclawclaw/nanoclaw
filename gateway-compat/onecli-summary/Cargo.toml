@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [workspace]
-members = ["crates/summary", "crates/apps"]
-default-members = [".", "crates/summary", "crates/apps"]
+members = ["crates/summary", "crates/common", "crates/apps"]
+default-members = [".", "crates/summary", "crates/common", "crates/apps"]
 
 [dependencies]
 apps = { path = "crates/apps" }

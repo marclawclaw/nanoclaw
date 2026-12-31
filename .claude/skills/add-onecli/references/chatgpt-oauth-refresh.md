@@ -7,7 +7,7 @@ OneCLI 1.42.0 could not refresh the ChatGPT OAuth credentials a provider
 imports (for example OpenCode's ChatGPT sign-in): its refresh request omitted the
 required client ID. OneCLI 1.43.1 sends it
 ([onecli/onecli#434](https://github.com/onecli/onecli/pull/434)), so the current
-pin (1.45.0) includes the fix, but NanoClaw has not yet verified an unattended
+pin (3.5.1) includes the fix, but NanoClaw has not yet verified an unattended
 refresh through it. Until it has, treat expiry as needing manual
 reauthentication, for OpenCode the
 [Recover a ChatGPT login](../../add-opencode/SKILL.md#recover-a-chatgpt-login) procedure.
