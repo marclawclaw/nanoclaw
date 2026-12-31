@@ -38,14 +38,15 @@ function curl(args: string[], input?: string): { ok: boolean; out: string } {
 /**
  * Setup instructions for when whoami fails. `body` is the gateway's error
  * JSON (when the configured gateway provides one). We surface the URL it
- * hands back — `secret_url` for an unknown host (HF's case), `connect_url`
- * for an OAuth app, `manage_url` when the secret exists but this agent lacks
- * access — so the link always points at the right gateway (local or hosted).
+ * hands back, so the link always points at the right gateway (local or
+ * hosted): `url`, or before OneCLI 3.5 `secret_url` for an unknown host (HF's
+ * case), `connect_url` for an OAuth app and `manage_url` when the secret
+ * exists but this agent lacks access.
  */
-function notSignedInMessage(body: string): string {
+export function notSignedInMessage(body: string): string {
   let setupUrl: string | undefined;
   try {
-    const e = JSON.parse(body) as { secret_url?: string; connect_url?: string; manage_url?: string };
+    const e = JSON.parse(body) as { url?: string; secret_url?: string; connect_url?: string; manage_url?: string };
     if (e.secret_url) {
       // The pre-filled `path` defaults to the failing request path
       // (/api/whoami-v2), which scopes the secret to that one endpoint. Blank
@@ -53,7 +54,7 @@ function notSignedInMessage(body: string): string {
       // included, not just whoami.
       setupUrl = e.secret_url.replace(/([?&]path=)[^&]*/, '$1');
     } else {
-      setupUrl = e.connect_url ?? e.manage_url;
+      setupUrl = e.url ?? e.connect_url ?? e.manage_url;
     }
   } catch {
     /* non-JSON body (e.g. HF's own error, or no gateway) — generic fallback */
