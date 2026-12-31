@@ -41,7 +41,11 @@ function req<T>(r: any): Promise<T> {
 }
 
 /** Create a database shaped like the Rust crypto store and fill it. */
-async function seedCryptoDb(opts: { withAccount: boolean; extra?: Record<string, unknown> }): Promise<void> {
+async function seedCryptoDb(opts: {
+  withAccount: boolean;
+  extra?: Record<string, unknown>;
+  remove?: string[];
+}): Promise<void> {
   const open = (globalThis as any).indexedDB.open(CRYPTO_DB, 107);
   open.onupgradeneeded = () => {
     const db = open.result;
@@ -57,6 +61,7 @@ async function seedCryptoDb(opts: { withAccount: boolean; extra?: Record<string,
   tx.objectStore('tracked_users').put(true, '@alice:example.org');
   tx.objectStore('inbound_group_sessions3').put(SESSION_ROW, 'room|s1');
   for (const [key, value] of Object.entries(opts.extra ?? {})) tx.objectStore('core').put(value, key);
+  for (const key of opts.remove ?? []) tx.objectStore('core').delete(key);
   await new Promise<void>((resolve, reject) => {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
@@ -140,17 +145,17 @@ describe('matrix crypto store snapshot', () => {
     const firstSnapshot = await dumpIndexedDB();
 
     // New state in memory, then the process dies halfway through writing it.
-    await seedCryptoDb({ withAccount: true, extra: { newer: 'state' } });
+    await seedCryptoDb({ withAccount: true, extra: { newer: 'state', newer2: 'state', newer3: 'state' } });
     const origPrepare = Database.prototype.prepare;
     vi.spyOn(Database.prototype, 'prepare').mockImplementation(function (this: Database.Database, sql: string) {
       const stmt = origPrepare.call(this, sql);
-      if (!sql.startsWith('INSERT OR REPLACE INTO idb_data')) return stmt;
+      if (!sql.includes('INSERT INTO idb_data')) return stmt;
       let calls = 0;
       return new Proxy(stmt, {
         get(target, prop) {
           if (prop !== 'run') return Reflect.get(target, prop);
           return (...args: unknown[]) => {
-            if (++calls === 3) throw new Error('killed mid-persist');
+            if (++calls === 5) throw new Error('killed mid-persist');
             return (target.run as (...a: unknown[]) => unknown)(...args);
           };
         },
@@ -162,6 +167,109 @@ describe('matrix crypto store snapshot', () => {
     freshIndexedDB();
     expect(await restoreCryptoStore(storeDir)).toBe(true);
     expect(await dumpIndexedDB()).toEqual(firstSnapshot);
+  });
+
+  it('writes only the rows that changed, and nothing when nothing changed', async () => {
+    const file = path.join(storeDir, CRYPTO_SNAPSHOT_FILE);
+    const extra = { ratchet: 1, used: 'one-time key' };
+    await seedCryptoDb({ withAccount: true, extra });
+    await persistCryptoStore(storeDir);
+    // Log every row SQLite really touches from here on.
+    const sql = new Database(file);
+    sql.exec(`
+      CREATE TABLE touched (what TEXT);
+      CREATE TRIGGER i AFTER INSERT ON idb_data BEGIN INSERT INTO touched VALUES ('insert ' || new.key); END;
+      CREATE TRIGGER u AFTER UPDATE ON idb_data BEGIN INSERT INTO touched VALUES ('update ' || new.key); END;
+      CREATE TRIGGER d AFTER DELETE ON idb_data BEGIN INSERT INTO touched VALUES ('delete ' || old.key); END;
+    `);
+    sql.close();
+    const touched = () => {
+      const db = new Database(file);
+      const rows = db.prepare('SELECT what FROM touched').pluck().all();
+      db.exec('DELETE FROM touched');
+      db.close();
+      return rows;
+    };
+
+    await seedCryptoDb({ withAccount: true, extra }); // the same records, written again
+    await persistCryptoStore(storeDir);
+    expect(touched()).toEqual([]);
+
+    await seedCryptoDb({ withAccount: true, extra: { ratchet: 2, session: 'new' }, remove: ['used'] });
+    await persistCryptoStore(storeDir);
+    expect(touched().sort()).toEqual(['delete used', 'insert session', 'update ratchet']);
+
+    // Nothing was written to IndexedDB since: the file isn't even opened.
+    const open = vi.spyOn((globalThis as any).indexedDB, 'databases');
+    await persistCryptoStore(storeDir);
+    expect(open).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+
+    const live = await dumpIndexedDB();
+    freshIndexedDB();
+    await restoreCryptoStore(storeDir);
+    expect(await dumpIndexedDB()).toEqual(live);
+  });
+
+  it('can skip a store where only the Olm account changed', async () => {
+    const put = async (key: string, value: unknown) => {
+      const db: any = await req((globalThis as any).indexedDB.open(CRYPTO_DB));
+      await req(db.transaction('core', 'readwrite').objectStore('core').put(value, key));
+      db.close();
+    };
+    const saved = (key: string) => {
+      const sql = new Database(path.join(storeDir, CRYPTO_SNAPSHOT_FILE), { readonly: true });
+      const value = sql.prepare("SELECT value FROM idb_data WHERE store = 'core' AND key = ?").pluck().get(key);
+      sql.close();
+      return value && JSON.parse(value as string);
+    };
+    await seedCryptoDb({ withAccount: true });
+    await persistCryptoStore(storeDir, { skipAccountOnly: true }); // the first one always saves
+    expect(saved('account')).toEqual(ACCOUNT);
+
+    await put('account', 'v2');
+    await persistCryptoStore(storeDir, { skipAccountOnly: true });
+    expect(saved('account')).toEqual(ACCOUNT);
+    await persistCryptoStore(storeDir);
+    expect(saved('account')).toBe('v2');
+
+    await put('account', 'v3');
+    await put('session', 'new');
+    await persistCryptoStore(storeDir, { skipAccountOnly: true });
+    expect([saved('account'), saved('session')]).toEqual(['v3', 'new']);
+  });
+
+  it('never mixes two moments of the store', async () => {
+    await seedCryptoDb({ withAccount: true, extra: { ratchet: 'before' } });
+    await persistCryptoStore(storeDir);
+    // While the persist reads, the store moves on: a room key arrives and the
+    // session that carried it steps forward.
+    const db: any = await req((globalThis as any).indexedDB.open(CRYPTO_DB));
+    const proto = Object.getPrototypeOf(db);
+    const { transaction } = proto;
+    for (let nth = 1, reads = nth; reads >= nth; nth++) {
+      const dir = path.join(storeDir, String(nth));
+      reads = 0;
+      proto.transaction = function (...args: unknown[]) {
+        if (this !== db && ++reads === nth) {
+          const tx = transaction.call(db, ['core', 'inbound_group_sessions3'], 'readwrite');
+          tx.objectStore('core').put(`after ${nth}`, 'ratchet');
+          tx.objectStore('inbound_group_sessions3').put(SESSION_ROW, `key ${nth}`);
+        }
+        return transaction.apply(this, args);
+      };
+      try {
+        await persistCryptoStore(dir);
+      } finally {
+        proto.transaction = transaction;
+      }
+      const sql = new Database(path.join(dir, CRYPTO_SNAPSHOT_FILE), { readonly: true });
+      const has = (key: string, value = '%') =>
+        Boolean(sql.prepare('SELECT 1 FROM idb_data WHERE key = ? AND value LIKE ?').get(key, value));
+      if (reads >= nth) expect(has('ratchet', `"after ${nth}"`)).toBe(has(`key ${nth}`));
+      sql.close();
+    }
+    db.close();
   });
 
   it('keeps persisting after a failed persist', async () => {

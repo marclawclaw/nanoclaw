@@ -173,27 +173,33 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
 }
 
 /**
- * Run `save` before each /keys/upload request leaves.
+ * Save the crypto store before each request to the homeserver leaves.
  *
- * Once the homeserver has a key it hands it to senders, so the private half
- * must survive a kill from that moment on. The Rust crypto stores new keys in
- * IndexedDB before it builds the upload, so saving here covers every key in it.
- * If `save` fails, nothing is uploaded; matrix-js-sdk logs it and tries again.
+ * After a kill the bot comes back with the last saved crypto state, so nobody
+ * may have seen a later one. A key upload hands out one-time keys. A to-device
+ * or room message moves a ratchet that the receiver follows. A /sync tells the
+ * server to forget the room keys it delivered last time. The Rust crypto writes
+ * its state to IndexedDB before it hands out a request, so saving here is
+ * enough, and it costs nothing when nothing changed.
  *
- * A save rewrites the whole store, so it is skipped when the upload is the one
- * last saved for: matrix-js-sdk 41 repeats a refused upload after every /sync,
- * and an account at the server's one-time-key limit is refused each time.
+ * One-time keys are in the Olm account, so an upload saves it even if nothing
+ * else changed. Other requests don't: every /sync rewrites the account. Nor does
+ * an upload that was saved before: matrix-js-sdk 41 repeats a refused one after
+ * every /sync, and a bot at the server's one-time-key limit is always refused.
+ *
+ * If a save fails, keys are not uploaded; matrix-js-sdk logs it and tries
+ * again. Other requests go ahead: a full disk shouldn't silence the bot.
  *
  * The adapter makes its client inside initialize(), and maybeInitE2EE() is its
  * last step before the client starts, so that is where the client is reached.
  */
-function wrapWithSaveBeforeKeyUpload<A extends object>(adapter: A, save: () => Promise<void>): A {
+function wrapWithSaveBeforeRequests<A extends object>(adapter: A, storePath: string): A {
   const internals = adapter as {
     client?: { http: { authedRequest(method: string, path: string, ...rest: unknown[]): Promise<unknown> } } | null;
     maybeInitE2EE?: () => Promise<void>;
   };
   if (typeof internals.maybeInitE2EE !== 'function') {
-    log.warn('Matrix: adapter has no maybeInitE2EE; a kill can lose uploaded encryption keys');
+    log.warn('Matrix: adapter has no maybeInitE2EE; a kill can lose encryption keys and sessions');
     return adapter;
   }
   const origMaybeInitE2EE = internals.maybeInitE2EE.bind(adapter);
@@ -202,11 +208,16 @@ function wrapWithSaveBeforeKeyUpload<A extends object>(adapter: A, save: () => P
     const http = internals.client?.http;
     if (http) {
       const origAuthedRequest = http.authedRequest.bind(http);
-      let savedFor: unknown;
+      let savedUpload: unknown;
       http.authedRequest = async (method, path, query, body, ...rest) => {
-        if (path.endsWith('/keys/upload') && (body === undefined || body !== savedFor)) {
-          await save();
-          savedFor = body;
+        const isUpload = path.endsWith('/keys/upload');
+        const newKeys = isUpload && (body === undefined || body !== savedUpload);
+        try {
+          await persistCryptoStore(storePath, { skipAccountOnly: !newKeys });
+          if (newKeys) savedUpload = body;
+        } catch (err) {
+          if (isUpload) throw err;
+          log.warn('Matrix crypto store persist failed', { when: 'request', err });
         }
         return origAuthedRequest(method, path, query, body, ...rest);
       };
@@ -232,7 +243,7 @@ registerChannelAdapter('matrix', {
     }
 
     const matrixAdapter = wrapWithDmResolution(createMatrixAdapter());
-    wrapWithSaveBeforeKeyUpload(matrixAdapter, () => persistCryptoStore(MATRIX_CRYPTO_STORE_PATH));
+    wrapWithSaveBeforeRequests(matrixAdapter, MATRIX_CRYPTO_STORE_PATH);
     const bridge = createChatSdkBridge({
       adapter: matrixAdapter,
       concurrency: 'concurrent',
@@ -272,9 +283,9 @@ registerChannelAdapter('matrix', {
         },
       });
 
-      // Crypto is initialised now. Persist right away, then every minute, so
-      // new Olm and Megolm sessions survive a restart. Uploaded keys don't wait
-      // for this: wrapWithSaveBeforeKeyUpload saves them first.
+      // Crypto is initialised now. Persist right away, then every minute.
+      // wrapWithSaveBeforeRequests already saves whatever others can depend on;
+      // this covers the rest, such as rooms the bot only reads.
       await persistCrypto('setup');
       if (!persistTimer) {
         persistTimer = setInterval(() => void persistCrypto('interval'), CRYPTO_PERSIST_INTERVAL_MS);
