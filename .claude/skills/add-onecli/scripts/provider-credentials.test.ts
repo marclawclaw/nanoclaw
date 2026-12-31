@@ -106,22 +106,20 @@ describe('OneCLI vault management', () => {
     }
   });
 
-  it('repairs a legacy header while keeping the existing secret value and grants', async () => {
+  it('asks for the value again to repair a legacy header, and writes nothing without it', async () => {
     const transport = vi.fn(
-      async (_url: string, init: RequestInit) =>
+      async () =>
         new Response(
-          JSON.stringify(
-            init.method === 'GET'
-              ? [{ ...metadata(), injectionConfig: { headerName: 'Authorization', valueFormat: 'Bearer {value}' } }]
-              : { success: true },
-          ),
+          JSON.stringify([
+            { ...metadata(), injectionConfig: { headerName: 'Authorization', valueFormat: 'Bearer {value}' } },
+          ]),
         ),
     );
-    await createOneCliCredentialConnection(google, 'http://vault.example', '', transport as typeof fetch).keep(
-      'existing-key',
-    );
-    expect(transport.mock.calls.map(([, request]) => request.method)).toEqual(['GET', 'PATCH']);
-    expect(JSON.parse(transport.mock.calls[1][1].body as string)).toEqual({ injectionConfig: google.injectionConfig });
+    const vault = createOneCliCredentialConnection(google, 'http://vault.example', '', transport as typeof fetch);
+    const id = await vault.find();
+    expect(vault.needsValue()).toBe(true);
+    await expect(vault.keep(id!)).rejects.toThrow('Enter the value again');
+    expect(transport).toHaveBeenCalledTimes(2);
   });
 
   it('uses the configured gateway, key and vault despite conflicting CLI settings', async () => {
@@ -271,7 +269,7 @@ describe('OneCLI credential host migration', () => {
     injectionConfig: { headerName: 'Authorization', valueFormat: 'Bearer {value}' },
   };
 
-  it.each(['keep', 'replace'])('requires confirmation and updates the same granted ID on %s', async (mode) => {
+  it('requires confirmation and the value, and updates the same granted ID', async () => {
     let current = { ...metadata(target), hostPattern: 'old.example' };
     const transport = vi.fn(async (_url: string, init: RequestInit) => {
       if (init.method === 'PATCH') current = { ...current, ...JSON.parse(init.body as string) };
@@ -282,16 +280,20 @@ describe('OneCLI credential host migration', () => {
     const id = await vault.find({ confirmHostChange });
     expect(confirmHostChange).toHaveBeenCalledWith('old.example', 'new.example');
     expect(transport.mock.calls.map(([, init]) => init.method)).toEqual(['GET']);
-    if (mode === 'keep') await vault.keep(id!);
-    else expect(await vault.save('replacement-fixture', id)).toBe('existing-key');
+    // OneCLI refuses a new host for a stored key without its value.
+    expect(vault.needsValue()).toBe(true);
+    await expect(vault.keep(id!)).rejects.toThrow('Enter the value again');
+    expect(transport.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true);
+    expect(await vault.save('replacement-fixture', id)).toBe('existing-key');
     const write = transport.mock.calls.at(-1)!;
     expect(write[0]).toBe('https://vault.example/v1/secrets/existing-key');
-    expect(JSON.parse(write[1].body as string)).toEqual(
-      mode === 'keep'
-        ? { hostPattern: 'new.example' }
-        : { value: 'replacement-fixture', hostPattern: 'new.example', injectionConfig: target.injectionConfig },
-    );
+    expect(JSON.parse(write[1].body as string)).toEqual({
+      value: 'replacement-fixture',
+      hostPattern: 'new.example',
+      injectionConfig: target.injectionConfig,
+    });
     expect(await vault.find()).toBe(id);
+    expect(vault.needsValue()).toBe(false);
   });
 
   it.each([
@@ -388,6 +390,12 @@ describe('gateway seam adapter', () => {
         { value: 'rotated-fixture', injectionConfig: google.injectionConfig },
       ],
     ]);
+  });
+
+  it('reports an entry that moves host as not reusable, so the caller asks for the value', async () => {
+    gateway(() => [{ ...metadata(), hostPattern: 'old.example' }]);
+    const connection = createProviderCredentialConnection(key());
+    expect(await connection.find({ confirmHostChange: async () => true })).toEqual({ reusable: false });
   });
 
   it('creates an entry when none exists and refuses keep() without one', async () => {
