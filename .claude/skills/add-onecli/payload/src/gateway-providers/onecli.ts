@@ -511,6 +511,7 @@ async function subscribeApprovals(
   const subscribedAt = Date.now();
   const client = onecli();
   const seen = new Set<string>();
+  const unreadable = new Set<string>();
   const answer = async (request: Approval, agentGroupId: string) => {
     // A held call another install's session made is never answered here, and
     // an ownership read that fails is asked again on the next poll: this copy
@@ -539,7 +540,7 @@ async function subscribeApprovals(
       await client.approvals.decide(request.id, { vault: request.vaultId, decision });
     } catch (err) {
       // Answered in the dashboard, or it ran out while the card waited.
-      if (!(err instanceof OneCLIApiError && [404, 409].includes(err.statusCode))) {
+      if (!(err instanceof OneCLIApiError && [404, 409, 410].includes(err.statusCode))) {
         log.error('OneCLI approval decision failed', { requestId: request.id, err });
       }
     }
@@ -554,7 +555,20 @@ async function subscribeApprovals(
       for (const entry of Object.values(record.groups)) if (entry.session) vaults.add(entry.session.vaultId);
       const pending = new Set<string>();
       for (const vault of vaults) {
-        for (const request of (await client.approvals.list({ vault })).data) {
+        let requests: Approval[];
+        try {
+          requests = (await client.approvals.list({ vault })).data;
+          unreadable.delete(vault);
+        } catch (err) {
+          // One group's own vault, deleted or closed to this key: only that
+          // group's calls go unanswered. The install's vault fails for all.
+          if (vault === vaultId || !(err instanceof OneCLIApiError && [403, 404].includes(err.statusCode))) throw err;
+          if (!unreadable.has(vault))
+            log.warn('OneCLI approvals of a vault cannot be read; skipping it', { vault, err });
+          unreadable.add(vault);
+          continue;
+        }
+        for (const request of requests) {
           pending.add(request.id);
           const agentGroupId = groupForSession(record, request.sessionId);
           if (!agentGroupId || seen.has(request.id)) continue;
