@@ -184,6 +184,7 @@
           - ".claude/skills/add-codex/**"
           - ".claude/skills/add-opencode/**"
           - ".claude/skills/add-ollama-provider/**"
+          - ".claude/skills/add-venice/**"
 
 "area/repository-maintenance":
   # Skill PRs regenerate .github/skill-pins; that alone is not repo maintenance.
