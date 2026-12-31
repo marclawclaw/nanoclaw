@@ -12,6 +12,7 @@ vi.mock('../log.js', () => ({
 
 import { closeDb, initTestDb, runMigrations } from '../db/index.js';
 import { createMessagingGroup, updateMessagingGroup } from '../db/messaging-groups.js';
+import { DmRooms } from './matrix-dm-rooms.js';
 import { RegisteredGroupRooms } from './matrix-room-kind.js';
 import { wrapWithDmResolution } from './matrix.js';
 
@@ -52,10 +53,11 @@ function setup(rooms: Record<string, FakeRoom>, direct?: Record<string, string[]
     startTyping: vi.fn(async () => undefined),
     openDM: vi.fn(async () => ROOM_THREAD),
     decodeThreadId,
+    initialize: vi.fn(async () => undefined),
     channelIdFromThreadId: (threadId: string) => `matrix:${encodeURIComponent(decodeThreadId(threadId).roomID)}`,
   };
   const groupRooms = new RegisteredGroupRooms();
-  const wrapped = wrapWithDmResolution(adapter as never, groupRooms) as unknown as {
+  const wrapped = wrapWithDmResolution(adapter as never, groupRooms, new DmRooms()) as unknown as {
     isDM(threadId: string): boolean;
     channelIdFromThreadId(threadId: string): string;
     postMessage(threadId: string, message: string): Promise<unknown>;
