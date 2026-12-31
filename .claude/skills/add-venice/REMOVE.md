@@ -10,7 +10,7 @@ For each group on `opencode` (`ncl groups list`, then
 - **Another provider**: `ncl groups config update --id <group-id> --provider claude`
 - **Another OpenCode backend**: run
   `pnpm exec tsx setup/index.ts --step provider-auth opencode`, which replaces
-  every setting in step 3. Skip step 3.
+  the backend and model. In step 3, delete only the `OPENCODE_MODEL_*` lines.
 
 If the group has a `venice/` model set, replace it with one the new provider or
 backend accepts.
@@ -23,9 +23,10 @@ rm -f scripts/venice-auth.ts scripts/venice-auth.test.ts
 
 ## 3. Remove the settings
 
-Only if `.env` still has `OPENCODE_PROVIDER=venice`, delete these lines from it:
-`OPENCODE_PROVIDER`, `OPENCODE_BASE_URL`, `OPENCODE_MODEL` and
-`OPENCODE_SMALL_MODEL`. If `DEFAULT_AGENT_PROVIDER=opencode` is set and no
+Delete these lines from `.env` if present: `OPENCODE_MODEL_CONTEXT_LIMIT`,
+`OPENCODE_MODEL_OUTPUT_LIMIT` and `OPENCODE_MODEL_INPUT_MODALITIES`. If it still
+has `OPENCODE_PROVIDER=venice`, also delete `OPENCODE_PROVIDER`,
+`OPENCODE_BASE_URL`, `OPENCODE_MODEL` and `OPENCODE_SMALL_MODEL`. If `DEFAULT_AGENT_PROVIDER=opencode` is set and no
 OpenCode backend remains, change it to an installed provider.
 
 ## 4. Restart

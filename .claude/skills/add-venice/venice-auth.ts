@@ -13,12 +13,15 @@ const PROVIDER = 'venice';
 const HOST = 'api.venice.ai';
 const BASE_URL = `https://${HOST}/api/v1`;
 
-const CATALOG_OVERRIDE_VARS = [
-  'OPENCODE_MODEL_CONTEXT_LIMIT',
-  'OPENCODE_MODEL_OUTPUT_LIMIT',
-  'OPENCODE_MODEL_INPUT_MODALITIES',
-];
 const MANUAL_MODEL = 'Enter a model id manually';
+
+interface VeniceModel {
+  id: string;
+  privacy?: string;
+  context?: number;
+  output?: number;
+  inputs: string[];
+}
 
 function answer<T>(value: T): Exclude<T, symbol> {
   if (p.isCancel(value)) throw new Error('Venice setup cancelled; saved defaults are unchanged.');
@@ -33,15 +36,72 @@ function rejectConflictingExports(defaults: Record<string, string>): void {
   }
 }
 
-async function chooseModel(known: string[], current?: string): Promise<string> {
-  if (known.length) {
+/** Venice's public model list, so no key is sent. Keeps the models an agent can run on. */
+async function fetchVeniceModels(): Promise<VeniceModel[]> {
+  const response = await fetch(`${BASE_URL}/models?type=text`, { signal: AbortSignal.timeout(10_000) });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const { data } = (await response.json()) as { data: { id: string; model_spec?: Record<string, any> }[] };
+  const models = data.flatMap(({ id, model_spec: spec }) => {
+    const can = spec?.capabilities;
+    if (!can?.supportsFunctionCalling || spec?.offline || validateModel(`${PROVIDER}/${id}`, PROVIDER)) return [];
+    return {
+      id: `${PROVIDER}/${id}`,
+      privacy: spec?.privacy,
+      context: spec?.availableContextTokens,
+      output: spec?.maxCompletionTokens,
+      inputs: [
+        can.supportsVision && 'image',
+        can.supportsAudioInput && 'audio',
+        can.supportsVideoInput && 'video',
+      ].filter(Boolean),
+    };
+  });
+  if (!models.length) throw new Error('no usable models in the response');
+  return models.sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/** Models described by the catalog inside the agent image, which only changes when the image is rebuilt. */
+function imageModels(): string[] {
+  try {
+    return discoverRuntimeModels(PROVIDER);
+  } catch {
+    return [];
+  }
+}
+
+async function listModels(inImage: () => string[]): Promise<VeniceModel[]> {
+  try {
+    return await fetchVeniceModels();
+  } catch (error) {
+    console.error(
+      `Could not read Venice's live model list (${(error as Error).message}). Using the agent image's list.`,
+    );
+    return inImage().map((id) => ({ id, inputs: [] }));
+  }
+}
+
+/** OpenCode's description of a model its catalog lacks. An empty value leaves the setting out. */
+function modelSettings(model?: VeniceModel): Record<string, string> {
+  return {
+    OPENCODE_MODEL_CONTEXT_LIMIT: String(model?.context ?? ''),
+    OPENCODE_MODEL_OUTPUT_LIMIT: String((model?.context && model.output) || ''),
+    OPENCODE_MODEL_INPUT_MODALITIES: model?.inputs.length ? ['text', ...model.inputs].join(',') : '',
+  };
+}
+
+async function chooseModel(models: VeniceModel[], current?: string): Promise<string> {
+  if (models.length) {
     const choice = answer(
       await p.autocomplete<string>({
         message: 'Which Venice model should OpenCode use? Type to search.',
-        options: [...known, MANUAL_MODEL].map((value) => ({ value, label: value })),
-        initialValue: current && known.includes(current) ? current : undefined,
+        options: [
+          ...models.map(({ id, privacy }) => ({ value: id, label: privacy ? `${id} (${privacy})` : id })),
+          { value: MANUAL_MODEL, label: MANUAL_MODEL },
+        ],
+        initialValue: models.find(({ id }) => id === current)?.id,
         maxItems: 10,
-        filter: (search, { value }) => value === MANUAL_MODEL || value.includes(search.trim().toLowerCase()),
+        filter: (search, { value, label }) =>
+          value === MANUAL_MODEL || (label ?? '').toLowerCase().includes(search.trim().toLowerCase()),
       }),
     );
     if (choice !== MANUAL_MODEL) return choice;
@@ -59,7 +119,7 @@ export async function runVeniceSetup(): Promise<void> {
   const backend = { OPENCODE_PROVIDER: PROVIDER, OPENCODE_BASE_URL: BASE_URL };
   rejectConflictingExports({ ...backend, OPENCODE_AUTH_MODE: '' });
 
-  const saved = readEnvFile(['OPENCODE_PROVIDER', 'OPENCODE_MODEL', ...CATALOG_OVERRIDE_VARS]);
+  const saved = readEnvFile(['OPENCODE_PROVIDER', 'OPENCODE_MODEL']);
   if (saved.OPENCODE_PROVIDER && saved.OPENCODE_PROVIDER !== PROVIDER) {
     const move = answer(
       await p.confirm({
@@ -79,17 +139,17 @@ export async function runVeniceSetup(): Promise<void> {
   });
   const canKeep = Boolean((await vault.find())?.reusable);
 
-  // The image's own catalog, not a refreshed one: a model the agent container
-  // does not know has no context window there, and OpenCode never compacts it.
-  let known: string[] = [];
-  try {
-    known = discoverRuntimeModels(PROVIDER);
-  } catch {
-    p.log.warn('Could not list Venice models from the agent image. Enter a model id manually.');
-  }
-  const model = await chooseModel(known, saved.OPENCODE_MODEL);
+  const inImage = imageModels();
+  const models = await listModels(() => inImage);
+  const model = await chooseModel(models, saved.OPENCODE_MODEL);
   const defaults = { ...backend, OPENCODE_MODEL: model, OPENCODE_SMALL_MODEL: model };
-  rejectConflictingExports(defaults);
+
+  // These settings also reach groups that name their own model, so they are
+  // written only for a model the image cannot describe itself.
+  const known = inImage.includes(model);
+  const described = models.find(({ id }) => id === model);
+  const settings = known && model === saved.OPENCODE_MODEL ? {} : modelSettings(known ? undefined : described);
+  rejectConflictingExports({ ...defaults, ...settings });
 
   const key = String(
     answer(
@@ -103,17 +163,14 @@ export async function runVeniceSetup(): Promise<void> {
   else await vault.keep();
   await endpoint?.configure();
 
-  upsertEnvVars(defaults);
+  upsertEnvVars({ ...defaults, ...Object.fromEntries(Object.entries(settings).filter(([, value]) => value)) });
   removeEnvVar('OPENCODE_AUTH_MODE');
+  for (const [name, value] of Object.entries(settings)) if (!value) removeEnvVar(name);
 
-  if (known.length && !known.includes(model)) {
+  if (!known && !described?.context) {
     p.log.warn(
-      `${model} is not in the agent image's catalog. Set OPENCODE_MODEL_CONTEXT_LIMIT in .env, or long sessions will not compact.`,
+      `The context window of ${model} is unknown. Set OPENCODE_MODEL_CONTEXT_LIMIT in .env, or long sessions will not compact.`,
     );
-  }
-  const overrides = CATALOG_OVERRIDE_VARS.filter((name) => process.env[name] ?? saved[name]);
-  if (overrides.length) {
-    p.log.warn(`${overrides.join(', ')} still set. They override the catalog, so check they match ${model}.`);
   }
   p.log.success(`OpenCode now uses ${model}. Restart the NanoClaw host to apply it.`);
 }
@@ -121,7 +178,9 @@ export async function runVeniceSetup(): Promise<void> {
 export async function runVeniceCli(args: string[]): Promise<void> {
   if (!args.length) return runVeniceSetup();
   if (args.length !== 1 || args[0] !== '--list') throw new Error('Usage: venice-auth.ts [--list]');
-  console.log(discoverRuntimeModels(PROVIDER).join('\n'));
+  const models = await listModels(imageModels);
+  if (!models.length) throw new Error('No Venice models found. Check the network, or build the agent image.');
+  console.log(models.map(({ id, privacy, context }) => [id, privacy, context].filter(Boolean).join('\t')).join('\n'));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

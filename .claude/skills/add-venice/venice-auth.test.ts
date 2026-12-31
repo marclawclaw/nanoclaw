@@ -14,11 +14,9 @@ vi.mock('@clack/prompts', () => ({
   password: async () => ui.key,
   log: { success: vi.fn(), warn: (message: string) => ui.warnings.push(message) },
 }));
-const catalog = vi.hoisted(() => ({ args: [] as string[] }));
 vi.mock('child_process', async (original) => ({
   ...(await original<typeof import('child_process')>()),
-  execFileSync: (_bin: string, args: string[]) => {
-    catalog.args = args;
+  execFileSync: () => {
     const entry = (id: string, toolcall: boolean) =>
       `venice/${id}\n${JSON.stringify({
         providerID: 'venice',
@@ -36,12 +34,32 @@ import { runVeniceCli, runVeniceSetup } from './venice-auth.js';
 
 type State = { calls: unknown[][]; found: { reusable: boolean } | null; fail: boolean };
 const store = globalThis as unknown as { __veniceGateway: State };
+const LIVE = [
+  {
+    id: 'fixture',
+    model_spec: { privacy: 'private', availableContextTokens: 1000, capabilities: { supportsFunctionCalling: true } },
+  },
+  {
+    id: 'brand-new',
+    model_spec: {
+      privacy: 'anonymized',
+      availableContextTokens: 256000,
+      maxCompletionTokens: 65536,
+      capabilities: { supportsFunctionCalling: true, supportsVision: true },
+    },
+  },
+  { id: 'chat-only', model_spec: { capabilities: { supportsFunctionCalling: false } } },
+  { id: 'down', model_spec: { offline: true, capabilities: { supportsFunctionCalling: true } } },
+];
+const fetchModels = vi.fn();
 const cwd = process.cwd();
 let root: string;
 
 beforeEach(() => {
   store.__veniceGateway = { calls: [], found: null, fail: false };
   Object.assign(ui, { key: 'fixture-key', move: true, model: 'venice/fixture', warnings: [] });
+  fetchModels.mockReset().mockImplementation(async () => Response.json({ data: LIVE }));
+  vi.stubGlobal('fetch', fetchModels);
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'venice-setup-'));
   const skill = path.join(root, '.claude/skills/add-fixture');
   fs.mkdirSync(path.join(skill, 'scripts'), { recursive: true });
@@ -72,6 +90,7 @@ beforeEach(() => {
 afterEach(() => {
   process.chdir(cwd);
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -136,21 +155,46 @@ describe('Venice setup', () => {
     expect(store.__veniceGateway.calls).toEqual([]);
   });
 
-  it('warns about a model the image does not know and about leftover model overrides', async () => {
-    fs.writeFileSync('.env', 'OPENCODE_MODEL_CONTEXT_LIMIT=8000\n');
-    ui.model = 'venice/newer';
+  it('describes a model newer than the image, and drops that when moving to one the image knows', async () => {
+    ui.model = 'venice/brand-new';
     await runVeniceSetup();
-    expect(ui.warnings).toEqual([
-      expect.stringContaining('not in the agent image'),
-      expect.stringContaining('OPENCODE_MODEL_CONTEXT_LIMIT still set'),
-    ]);
+    expect(containerEnv()).toMatchObject({
+      OPENCODE_MODEL: 'venice/brand-new',
+      OPENCODE_MODEL_CONTEXT_LIMIT: '256000',
+      OPENCODE_MODEL_OUTPUT_LIMIT: '65536',
+      OPENCODE_MODEL_INPUT_MODALITIES: 'text,image',
+    });
+    expect(ui.warnings).toEqual([]);
+
+    ui.model = 'venice/fixture';
+    await runVeniceSetup();
+    expect(envFile()).not.toMatch(/CONTEXT_LIMIT|OUTPUT_LIMIT|MODALITIES/);
   });
 
-  it('lists only the models that can call tools, from the image as built', async () => {
+  it('keeps limits the operator set for the current model', async () => {
+    fs.writeFileSync('.env', 'OPENCODE_MODEL=venice/fixture\nOPENCODE_MODEL_CONTEXT_LIMIT=8000\n');
+    await runVeniceSetup();
+    expect(envFile()).toContain('OPENCODE_MODEL_CONTEXT_LIMIT=8000');
+  });
+
+  it('warns when nothing describes a typed model id', async () => {
+    ui.model = 'venice/typed-by-hand';
+    await runVeniceSetup();
+    expect(ui.warnings).toEqual([expect.stringContaining('context window of venice/typed-by-hand is unknown')]);
+  });
+
+  it('lists live tool-capable models without sending a key, and falls back to the image', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     await runVeniceCli(['--list']);
-    expect(log).toHaveBeenCalledWith('venice/fixture');
-    expect(catalog.args).not.toContain('--refresh');
-    log.mockRestore();
+    expect(log).toHaveBeenLastCalledWith('venice/brand-new\tanonymized\t256000\nvenice/fixture\tprivate\t1000');
+    expect(fetchModels.mock.calls[0][0]).toBe('https://api.venice.ai/api/v1/models?type=text');
+    expect(fetchModels.mock.calls[0][1].headers).toBeUndefined();
+
+    fetchModels.mockRejectedValue(new Error('offline'));
+    await runVeniceCli(['--list']);
+    expect(log).toHaveBeenLastCalledWith('venice/fixture');
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('offline'));
+    vi.restoreAllMocks();
   });
 });

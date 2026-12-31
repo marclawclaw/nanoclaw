@@ -55,7 +55,7 @@ terminal, from the project root. Never ask for the key in chat.
 pnpm exec tsx scripts/venice-auth.ts
 ```
 
-It offers the Venice models that can call tools, stores the key in the selected
+It reads Venice's live model list, offers the models that can call tools, stores the key in the selected
 credential gateway for `api.venice.ai` only, and writes the OpenCode defaults to
 `.env`. The key itself is not written to `.env`.
 
@@ -66,9 +66,8 @@ matters for a personal assistant:
 - **Anonymised**: an outside company runs the model. Venice hides who is asking,
   but that company sees the prompt. Expect this for Claude, GPT and Gemini.
 
-The list does not show which is which. Check the model on
-<https://docs.venice.ai/overview/models>, or its `model_spec.privacy` value in
-Venice's `/models` API.
+The picker shows `private` or `anonymized` beside each model, and typing either
+word filters by it.
 
 ## 4. Switch a group over
 
@@ -98,7 +97,8 @@ the key, tool calling and session continuation.
 ## Change the model or key
 
 Run `pnpm exec tsx scripts/venice-auth.ts` again and leave the key blank to keep
-it. `--list` prints the available models without changing anything. Restart the
+it. `--list` prints Venice's current models, with privacy and context window,
+without changing anything or needing a key. Restart the
 host and the affected groups afterwards.
 
 ## Troubleshooting
@@ -111,10 +111,13 @@ host and the affected groups afterwards.
 - **429**: Venice's rate limit for the account.
 - **"Model not found"**: the group still names another backend's model. Set a
   `venice/` model as in step 4.
-- **A new Venice model is missing from the list**: the list comes from the
-  OpenCode version in the agent image. Type the id by hand and set
-  `OPENCODE_MODEL_CONTEXT_LIMIT` in `.env`, or long sessions will not compact.
-- **The model list is empty**: the agent image is missing or was built before
-  OpenCode was added. Run `./container/build.sh build`.
+- **A model newer than the agent image**: OpenCode's built-in catalog does not
+  describe it, so setup saves its context window and input types to `.env` as
+  `OPENCODE_MODEL_*`. Those settings are install-wide and also reach groups with
+  their own `model`. Give such a group the same model, or update OpenCode with
+  `/add-opencode` and rerun setup, which clears them.
+- **"Could not read Venice's live model list"**: the host cannot reach
+  `api.venice.ai`. Setup falls back to the list inside the agent image, which may
+  be out of date and shows no privacy label.
 
 To remove Venice, follow [REMOVE.md](REMOVE.md).
