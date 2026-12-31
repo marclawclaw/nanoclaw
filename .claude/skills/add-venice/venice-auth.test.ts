@@ -1,7 +1,3 @@
-// Drives Venice setup through the real gateway lookup, `.env` writer and
-// installed OpenCode provider. Only the prompts, the container runtime and the
-// gateway's own storage are faked, so a change to what OpenCode reads or
-// declares turns this red.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,9 +5,11 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const ui = vi.hoisted(() => ({ key: 'fixture-key', move: true, model: 'venice/fixture', warnings: [] as string[] }));
-vi.mock('../setup/lib/bright-select.js', () => ({ brightSelect: async () => ui.model }));
 vi.mock('@clack/prompts', () => ({
   isCancel: () => false,
+  autocomplete: async ({ options }: { options: { value: string }[] }) =>
+    options.some(({ value }) => value === ui.model) ? ui.model : 'Enter a model id manually',
+  text: async () => ui.model,
   confirm: async () => ui.move,
   password: async () => ui.key,
   log: { success: vi.fn(), warn: (message: string) => ui.warnings.push(message) },
@@ -108,7 +106,6 @@ describe('Venice setup', () => {
       OPENCODE_SMALL_MODEL: 'venice/fixture',
       OPENCODE_AUTH_MODE: 'api-key',
     });
-    // The gateway approves model traffic only to the domains OpenCode declares.
     expect(openCodeModelDomains()).toContain('api.venice.ai');
     expect(envFile()).toContain('KEEP=1');
     expect(envFile()).not.toContain('fixture-key');

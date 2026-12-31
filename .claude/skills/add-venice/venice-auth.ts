@@ -1,13 +1,3 @@
-/**
- * Point the installed OpenCode provider at Venice (https://venice.ai).
- *
- *   pnpm exec tsx scripts/venice-auth.ts          save a key, choose a model, write the defaults
- *   pnpm exec tsx scripts/venice-auth.ts --list   print the Venice models that can run an agent
- *
- * OpenCode ships a native `venice` backend: its catalog knows each model's
- * context window and input types, which a generic OpenAI-compatible endpoint
- * does not report. The key goes only to the selected credential gateway.
- */
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -16,27 +6,25 @@ import * as p from '@clack/prompts';
 import { getCredentialStore } from '../setup/gateways/credential-store.js';
 import { removeEnvVar, upsertEnvVars } from '../setup/set-env.js';
 import { readEnvFile } from '../src/env.js';
-import { chooseOpenCodeModel, discoverRuntimeModels } from './opencode-model-config.js';
+import { discoverRuntimeModels, validateModel } from './opencode-model-config.js';
 import { createOpenCodeVault } from './opencode-vault.js';
 
 const PROVIDER = 'venice';
 const HOST = 'api.venice.ai';
-/** An explicit URL, not `native`: the OpenCode host contract declares a configured HTTPS host to the gateway. */
 const BASE_URL = `https://${HOST}/api/v1`;
 
-/** They describe one particular model and would override what the catalog says about a Venice one. */
-const MODEL_OVERRIDES = [
+const CATALOG_OVERRIDE_VARS = [
   'OPENCODE_MODEL_CONTEXT_LIMIT',
   'OPENCODE_MODEL_OUTPUT_LIMIT',
   'OPENCODE_MODEL_INPUT_MODALITIES',
 ];
+const MANUAL_MODEL = 'Enter a model id manually';
 
 function answer<T>(value: T): Exclude<T, symbol> {
   if (p.isCancel(value)) throw new Error('Venice setup cancelled; saved defaults are unchanged.');
   return value as Exclude<T, symbol>;
 }
 
-/** The host prefers an exported value over `.env`, so a conflicting one would silently win. */
 function rejectConflictingExports(defaults: Record<string, string>): void {
   for (const [name, value] of Object.entries(defaults)) {
     if (process.env[name] !== undefined && process.env[name] !== value) {
@@ -45,11 +33,33 @@ function rejectConflictingExports(defaults: Record<string, string>): void {
   }
 }
 
+async function chooseModel(known: string[], current?: string): Promise<string> {
+  if (known.length) {
+    const choice = answer(
+      await p.autocomplete<string>({
+        message: 'Which Venice model should OpenCode use? Type to search.',
+        options: [...known, MANUAL_MODEL].map((value) => ({ value, label: value })),
+        initialValue: current && known.includes(current) ? current : undefined,
+        maxItems: 10,
+        filter: (search, { value }) => value === MANUAL_MODEL || value.includes(search.trim().toLowerCase()),
+      }),
+    );
+    if (choice !== MANUAL_MODEL) return choice;
+  }
+  return answer(
+    await p.text({
+      message: 'Venice model id',
+      placeholder: `${PROVIDER}/<model-id>`,
+      validate: (value) => validateModel(String(value ?? '').trim(), PROVIDER),
+    }),
+  ).trim();
+}
+
 export async function runVeniceSetup(): Promise<void> {
   const backend = { OPENCODE_PROVIDER: PROVIDER, OPENCODE_BASE_URL: BASE_URL };
   rejectConflictingExports({ ...backend, OPENCODE_AUTH_MODE: '' });
 
-  const saved = readEnvFile(['OPENCODE_PROVIDER', 'OPENCODE_MODEL', ...MODEL_OVERRIDES]);
+  const saved = readEnvFile(['OPENCODE_PROVIDER', 'OPENCODE_MODEL', ...CATALOG_OVERRIDE_VARS]);
   if (saved.OPENCODE_PROVIDER && saved.OPENCODE_PROVIDER !== PROVIDER) {
     const move = answer(
       await p.confirm({
@@ -77,7 +87,7 @@ export async function runVeniceSetup(): Promise<void> {
   } catch {
     p.log.warn('Could not list Venice models from the agent image. Enter a model id manually.');
   }
-  const model = await chooseOpenCodeModel(PROVIDER, known, saved.OPENCODE_MODEL);
+  const model = await chooseModel(known, saved.OPENCODE_MODEL);
   const defaults = { ...backend, OPENCODE_MODEL: model, OPENCODE_SMALL_MODEL: model };
   rejectConflictingExports(defaults);
 
@@ -93,7 +103,6 @@ export async function runVeniceSetup(): Promise<void> {
   else await vault.keep();
   await endpoint?.configure();
 
-  // Defaults change only once the credential is in place.
   upsertEnvVars(defaults);
   removeEnvVar('OPENCODE_AUTH_MODE');
 
@@ -102,7 +111,7 @@ export async function runVeniceSetup(): Promise<void> {
       `${model} is not in the agent image's catalog. Set OPENCODE_MODEL_CONTEXT_LIMIT in .env, or long sessions will not compact.`,
     );
   }
-  const overrides = MODEL_OVERRIDES.filter((name) => process.env[name] ?? saved[name]);
+  const overrides = CATALOG_OVERRIDE_VARS.filter((name) => process.env[name] ?? saved[name]);
   if (overrides.length) {
     p.log.warn(`${overrides.join(', ')} still set. They override the catalog, so check they match ${model}.`);
   }
