@@ -297,6 +297,33 @@ describe('OneCLI gateway package', () => {
     await expect(subscribe(async () => 'deny', new AbortController().signal)).rejects.toThrow('403');
   });
 
+  it.each([404, 403])('a group vault that answers %s leaves the other groups their approvals', async (status) => {
+    writeSessions({
+      version: 1,
+      groups: {
+        g0: { grants: [], session: { id: 'ses-g0', token: 'oc_agent_g0', vaultId: 'vault-own' } },
+        g1: { grants: [], session: { id: 'ses-g1', token: 'oc_agent_g1', vaultId: 'vault-z' } },
+      },
+    });
+    const refused = await apiError(status, 'refused');
+    api.list.mockImplementation(async ({ vault }: { vault: string }) => {
+      if (vault === 'vault-own') throw refused;
+      return { data: vault === 'vault-z' ? [approval('a1', 'ses-g1', { vaultId: 'vault-z' })] : [] };
+    });
+    const controller = new AbortController();
+    const running = subscribe(async () => 'approve', controller.signal);
+    await vi.waitFor(() => expect(api.decide).toHaveBeenCalledWith('a1', { vault: 'vault-z', decision: 'approve' }));
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    controller.abort();
+    await running;
+  });
+
+  it('the install’s own vault failing still ends the subscription', async () => {
+    twoGroups();
+    api.list.mockRejectedValueOnce(await apiError(404, 'NOT_FOUND'));
+    await expect(subscribe(async () => 'deny', new AbortController().signal)).rejects.toThrow('404');
+  });
+
   it('owns endpoint configuration and returns a typed session contribution', async () => {
     const controller = new AbortController();
     const lease = await provider.sessions.ensure(input('s1'), controller.signal);
