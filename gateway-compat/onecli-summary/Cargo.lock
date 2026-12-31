@@ -16,6 +16,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "common"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "form_urlencoded"
 version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -119,6 +126,7 @@ name = "summary"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "common",
  "form_urlencoded",
  "percent-encoding",
  "serde",

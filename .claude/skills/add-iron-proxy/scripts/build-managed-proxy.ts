@@ -16,6 +16,7 @@ const compatibilityInputs = [
   'Cargo.toml',
   'Cargo.lock',
   'crates/apps/Cargo.toml',
+  'crates/common/Cargo.toml',
   'crates/summary/Cargo.toml',
   'src/main.rs',
   'prepare.py',
