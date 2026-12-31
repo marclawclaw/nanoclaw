@@ -648,12 +648,12 @@ registerGatewayProvider({
             action: 'operator_console' as const,
             connect_url: consoleUrl,
             message:
-              'Connect the account in OneCLI and grant access to the agent, then retry the original request. A native connect_url returned by the gateway can be used directly.',
+              'Connect the account in OneCLI and grant access to the agent, then retry the original request. The url in an error from the gateway can be used directly.',
           }
         : {
             status: 'unsupported' as const,
             message:
-              'Use the native connect_url returned by OneCLI, or ask the operator to set ONECLI_CONSOLE_URL for a console handoff. Do not guess a dashboard URL from an API URL.',
+              'Use the url in the error OneCLI returned, or ask the operator to set ONECLI_CONSOLE_URL for a console handoff. Do not guess a dashboard URL from an API URL.',
           };
     },
   },
