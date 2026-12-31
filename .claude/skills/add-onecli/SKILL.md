@@ -39,14 +39,14 @@ import './onecli.js';
 ## Install the pinned SDK
 
 ```nc:dep manager:pnpm
-@onecli-sh/sdk@4.6.0
+@onecli-sh/sdk@4.11.0
 ```
 
 ## Configure the gateway
 
 The setup script safely reuses a healthy existing installation, installs the pinned local gateway when absent, or uses `NANOCLAW_ONECLI_API_HOST` and `NANOCLAW_ONECLI_API_TOKEN` for a remote gateway.
 
-This integration supports the gateway version pinned in `.claude/skills/add-onecli/versions.json` (`onecli-gateway`, today 3.3.1; not the `versions.json` at the project root) and later 3.x releases. It uses agent sessions and vaults, which OneCLI added in 3.0; setup stops on OneCLI 1.x or 2.x with `gateway_upgrade_required`: follow [Upgrading the OneCLI gateway](payload/docs/onecli-upgrades.md) to move it to the pin. The CLI (`onecli-cli`) and SDK (`onecli-sdk`) have their own pins.
+This integration supports the gateway version pinned in `.claude/skills/add-onecli/versions.json` (`onecli-gateway`, today 3.5.1; not the `versions.json` at the project root) and later 3.x releases. It uses agent sessions and vaults, which OneCLI added in 3.0; setup stops on OneCLI 1.x or 2.x with `gateway_upgrade_required`: follow [Upgrading the OneCLI gateway](payload/docs/onecli-upgrades.md) to move it to the pin. The CLI (`onecli-cli`) and SDK (`onecli-sdk`) have their own pins.
 
 Setup gives this install its own OneCLI key (Manage and Approve) and vault, and writes `ONECLI_URL` (the API, port 10256), `ONECLI_API_KEY`, `ONECLI_VAULT_ID` and `ONECLI_CONSOLE_URL` to `.env`. On a OneCLI with nobody in it, it makes the dashboard's owner account and keeps its sign-in in `data/onecli/console-login.json` (0600): show the user `CONSOLE_LOGIN_HINT`. On a OneCLI that already has an owner, it stops with `onecli_owner_exists`: the user makes a key with Manage and Approve in the dashboard, and setup runs again with `NANOCLAW_ONECLI_API_TOKEN=<key>`.
 
