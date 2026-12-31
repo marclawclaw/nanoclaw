@@ -12,14 +12,31 @@
  *   MATRIX_INVITE_AUTOJOIN_ALLOWLIST — comma-separated user IDs allowed to invite
  *   MATRIX_RECOVERY_KEY         — enable E2EE cross-signing
  *   MATRIX_DEVICE_ID            — stable device ID across restarts
+ *
+ * E2EE state is durable: the crypto store is snapshotted to
+ * data/matrix-crypto-store/crypto-idb.sqlite (see matrix-idb-persist.ts).
  */
+// An in-memory IndexedDB for matrix-sdk-crypto-wasm, which has no store on
+// Node otherwise. Must load before the adapter initialises crypto;
+// matrix-idb-persist.ts makes it durable across restarts.
+import 'fake-indexeddb/auto';
+import path from 'path';
+
 import { createMatrixAdapter } from '@beeper/chat-adapter-matrix';
 
+import { DATA_DIR } from '../config.js';
 import { log } from '../log.js';
 import { readEnvFile } from '../env.js';
 import type { ChannelDefaults } from './adapter.js';
+import { persistCryptoStore, restoreCryptoStore } from './matrix-idb-persist.js';
+import { wrapWithEncryptOrRefuse } from './matrix-encrypt-or-refuse.js';
 import { createChatSdkBridge } from './chat-sdk-bridge.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import { wrapWithLateRoomKeyHold } from './matrix-late-keys.js';
+import { wrapWithEncryptedAttachments } from './matrix-attachments.js';
+import { DmRooms } from './matrix-dm-rooms.js';
+import { classifyRoom, RegisteredGroupRooms, type ClassifiableClient, type RoomKind } from './matrix-room-kind.js';
+import { wrapWithHomeserverMediaOnly } from './matrix-media-token.js';
 
 /**
  * Assumes a dedicated bot account on a homeserver (the common install).
@@ -32,6 +49,10 @@ const MATRIX_DEFAULTS: ChannelDefaults = {
   group: { engageMode: 'mention', threads: false, unknownSenderPolicy: 'request_approval' },
   mentions: 'platform',
 };
+
+/** Where the crypto store snapshot lives. Deleting it means a new device identity. */
+const MATRIX_CRYPTO_STORE_PATH = path.join(DATA_DIR, 'matrix-crypto-store');
+const CRYPTO_PERSIST_INTERVAL_MS = 60_000;
 
 const ENV_KEYS = [
   'MATRIX_BASE_URL',
@@ -55,20 +76,39 @@ const ENV_KEYS = [
  * the user and the messaging group reference the same stable identifier.
  *
  * Two directions to bridge:
- *   - Outbound: delivery passes "matrix:@user:server" → resolve to room via openDM
+ *   - Outbound: delivery passes "matrix:@user:server" → the room that user last
+ *     wrote in, or openDM for a user who hasn't written yet
  *   - Inbound: adapter emits "matrix:!room:server" → rewrite to user handle
  *     so the router finds the existing messaging group instead of creating
  *     a new one.
  *
- * Both resolutions are cached for the process lifetime.
+ * The room a user last wrote in is kept across restarts (matrix-dm-rooms.ts).
  */
-function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): typeof adapter {
+export function wrapWithDmResolution(
+  adapter: ReturnType<typeof createMatrixAdapter>,
+  groupRooms: RegisteredGroupRooms,
+  dmRooms: DmRooms,
+): typeof adapter {
+  const origInitialize = adapter.initialize.bind(adapter);
   const origPostMessage = adapter.postMessage.bind(adapter);
   const origStartTyping = adapter.startTyping.bind(adapter);
   const origChannelIdFromThreadId = adapter.channelIdFromThreadId.bind(adapter);
 
-  // roomId → user handle, used to rewrite inbound channel IDs.
+  // roomId → user handle for rooms nobody has written in yet (dmRooms has the
+  // rest), used to rewrite inbound channel IDs.
   const roomToUserCache = new Map<string, string>();
+
+  function roomKind(threadId: string): RoomKind {
+    const { roomID } = adapter.decodeThreadId(threadId);
+    const { client, userID } = adapter as unknown as { client?: ClassifiableClient | null; userID?: string };
+    return classifyRoom({
+      roomID,
+      client,
+      botUserID: userID,
+      isRegisteredGroup: groupRooms.has(origChannelIdFromThreadId(threadId)),
+      knownDmUser: dmRooms.userFor(roomID) ?? roomToUserCache.get(roomID),
+    });
+  }
 
   function isUserHandle(threadId: string): boolean {
     try {
@@ -79,10 +119,26 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
     }
   }
 
+  /** The room the user last wrote in, unless it stopped being their DM or the bot left it. */
+  function usableLastRoom(userHandle: string): string | undefined {
+    const roomID = dmRooms.roomFor(userHandle);
+    if (!roomID) return undefined;
+    const threadId = adapter.encodeThreadId({ roomID });
+    if (roomKind(threadId).kind !== 'dm') return undefined;
+    const { client } = adapter as unknown as {
+      client?: { getRoom(id: string): { getMyMembership(): string } | null } | null;
+    };
+    const room = client?.getRoom(roomID);
+    return !room || room.getMyMembership() === 'join' ? threadId : undefined;
+  }
+
   async function resolveThreadId(threadId: string): Promise<string> {
     if (!isUserHandle(threadId)) return threadId;
 
     const userHandle = threadId.startsWith('matrix:') ? threadId.slice('matrix:'.length) : threadId;
+    const lastRoom = usableLastRoom(userHandle);
+    if (lastRoom) return lastRoom;
+
     log.info('Matrix: resolving DM room for user handle', { userHandle });
     const resolved = await adapter.openDM(userHandle);
 
@@ -103,21 +159,11 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
       const { roomID } = adapter.decodeThreadId(threadId);
       if (!roomID.startsWith('!')) return origChannelIdFromThreadId(threadId);
 
-      const cached = roomToUserCache.get(roomID);
-      if (cached) return `matrix:${cached}`;
+      const room = roomKind(threadId);
+      if (room.kind !== 'dm' || !room.user) return origChannelIdFromThreadId(threadId);
 
-      // Not cached — check if this is a DM by membership count
-      const client = (adapter as any).client;
-      const room = client?.getRoom(roomID);
-      if (!room) return origChannelIdFromThreadId(threadId);
-      if (room.getJoinedMemberCount() > 2) return origChannelIdFromThreadId(threadId);
-
-      const botId = (adapter as any).userID;
-      const otherMember = room.getJoinedMembers().find((m: { userId: string }) => m.userId !== botId);
-      if (!otherMember) return origChannelIdFromThreadId(threadId);
-
-      roomToUserCache.set(roomID, otherMember.userId);
-      return `matrix:${otherMember.userId}`;
+      roomToUserCache.set(roomID, room.user);
+      return `matrix:${room.user}`;
     } catch {
       return origChannelIdFromThreadId(threadId);
     }
@@ -125,20 +171,19 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
 
   // The Chat SDK calls adapter.isDM(threadId) synchronously to decide whether
   // to dispatch to onDirectMessage handlers. The Matrix adapter doesn't expose
-  // this method — it only has an async isDirectRoom(). We add a synchronous
-  // isDM that checks room membership count: 2 members = DM.
+  // this method — it only has an async isDirectRoom().
   (adapter as any).isDM = (threadId: string): boolean => {
     try {
-      const { roomID } = adapter.decodeThreadId(threadId);
-      const client = (adapter as any).client;
-      if (!client) return false;
-      const room = client.getRoom(roomID);
-      if (!room) return false;
-      const members = room.getJoinedMemberCount();
-      return members <= 2;
+      return roomKind(threadId).kind === 'dm';
     } catch {
       return false;
     }
+  };
+
+  // Before the adapter starts syncing, so the first message is classified right.
+  adapter.initialize = async (chat) => {
+    await dmRooms.load(chat.getState());
+    await origInitialize(chat);
   };
 
   adapter.postMessage = async (
@@ -157,6 +202,65 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
   return adapter;
 }
 
+function withChannelPrefix(userId: string): string {
+  return !userId || userId.startsWith('matrix:') ? userId : `matrix:${userId}`;
+}
+
+/**
+ * Save the crypto store before each request to the homeserver leaves.
+ *
+ * After a kill the bot comes back with the last saved crypto state, so nobody
+ * may have seen a later one. A key upload hands out one-time keys. A to-device
+ * or room message moves a ratchet that the receiver follows. A /sync tells the
+ * server to forget the room keys it delivered last time. The Rust crypto writes
+ * its state to IndexedDB before it hands out a request, so saving here is
+ * enough, and it costs nothing when nothing changed.
+ *
+ * One-time keys are in the Olm account, so an upload saves it even if nothing
+ * else changed. Other requests don't: every /sync rewrites the account. Nor does
+ * an upload that was saved before: matrix-js-sdk 41 repeats a refused one after
+ * every /sync, and a bot at the server's one-time-key limit is always refused.
+ *
+ * If a save fails, keys are not uploaded; matrix-js-sdk logs it and tries
+ * again. Other requests go ahead: a full disk shouldn't silence the bot.
+ *
+ * The adapter makes its client inside initialize(), and maybeInitE2EE() is its
+ * last step before the client starts, so that is where the client is reached.
+ */
+function wrapWithSaveBeforeRequests<A extends object>(adapter: A, storePath: string): A {
+  const internals = adapter as {
+    client?: { http: { authedRequest(method: string, path: string, ...rest: unknown[]): Promise<unknown> } } | null;
+    maybeInitE2EE?: () => Promise<void>;
+  };
+  if (typeof internals.maybeInitE2EE !== 'function') {
+    log.warn('Matrix: adapter has no maybeInitE2EE; a kill can lose encryption keys and sessions');
+    return adapter;
+  }
+  const origMaybeInitE2EE = internals.maybeInitE2EE.bind(adapter);
+
+  internals.maybeInitE2EE = async () => {
+    const http = internals.client?.http;
+    if (http) {
+      const origAuthedRequest = http.authedRequest.bind(http);
+      let savedUpload: unknown;
+      http.authedRequest = async (method, path, query, body, ...rest) => {
+        const isUpload = path.endsWith('/keys/upload');
+        const newKeys = isUpload && (body === undefined || body !== savedUpload);
+        try {
+          await persistCryptoStore(storePath, { skipAccountOnly: !newKeys });
+          if (newKeys) savedUpload = body;
+        } catch (err) {
+          if (isUpload) throw err;
+          log.warn('Matrix crypto store persist failed', { when: 'request', err });
+        }
+        return origAuthedRequest(method, path, query, body, ...rest);
+      };
+    }
+    await origMaybeInitE2EE();
+  };
+  return adapter;
+}
+
 registerChannelAdapter('matrix', {
   factory: () => {
     const env = readEnvFile([...ENV_KEYS]);
@@ -172,7 +276,16 @@ registerChannelAdapter('matrix', {
       process.env.MATRIX_INVITE_AUTOJOIN = 'true';
     }
 
-    const matrixAdapter = wrapWithDmResolution(createMatrixAdapter());
+    const groupRooms = new RegisteredGroupRooms();
+    const dmRooms = new DmRooms();
+    const matrixAdapter = wrapWithLateRoomKeyHold(
+      wrapWithDmResolution(
+        wrapWithEncryptOrRefuse(wrapWithEncryptedAttachments(wrapWithHomeserverMediaOnly(createMatrixAdapter()))),
+        groupRooms,
+        dmRooms,
+      ),
+    );
+    wrapWithSaveBeforeRequests(matrixAdapter, MATRIX_CRYPTO_STORE_PATH);
     const bridge = createChatSdkBridge({
       adapter: matrixAdapter,
       concurrency: 'concurrent',
@@ -180,25 +293,56 @@ registerChannelAdapter('matrix', {
       defaults: MATRIX_DEFAULTS,
     });
 
+    const persistCrypto = (when: string): Promise<void> =>
+      persistCryptoStore(MATRIX_CRYPTO_STORE_PATH).catch((err) =>
+        log.warn('Matrix crypto store persist failed', { when, err }),
+      );
+    let persistTimer: ReturnType<typeof setInterval> | null = null;
+
     // Matrix user IDs contain ":" (e.g. "@user:matrix.org") which the shared
-    // permissions module interprets as already-prefixed. Wrap onInbound to
-    // ensure senderId always carries the "matrix:" channel prefix so user
-    // records match between init-first-agent and inbound routing.
+    // permissions module interprets as already-prefixed. Wrap onInbound and
+    // onAction so the user ID always carries the "matrix:" channel prefix and
+    // matches the user records init-first-agent and inbound routing create.
     const origSetup = bridge.setup.bind(bridge);
     bridge.setup = async (hostConfig) => {
+      // Load the persisted crypto store BEFORE the adapter initialises crypto
+      // (origSetup → initRustCrypto reads IndexedDB). A failed restore stops
+      // setup: carrying on would mint a new Olm account under the stored
+      // device ID and later overwrite the good snapshot with it.
+      await restoreCryptoStore(MATRIX_CRYPTO_STORE_PATH);
+
       const origOnInbound = hostConfig.onInbound.bind(hostConfig);
+      await groupRooms.refresh();
       await origSetup({
         ...hostConfig,
-        onInbound: (platformId, threadId, message) => {
+        onInbound: async (platformId, threadId, message) => {
           if (message.content && typeof message.content === 'object') {
             const content = message.content as Record<string, unknown>;
-            if (typeof content.senderId === 'string' && !content.senderId.startsWith('matrix:')) {
-              content.senderId = `matrix:${content.senderId}`;
+            if (typeof content.senderId === 'string') {
+              content.senderId = withChannelPrefix(content.senderId);
             }
           }
-          return origOnInbound(platformId, threadId, message);
+          // Before routing, so the reply to this message already goes there.
+          if (threadId && platformId.startsWith('matrix:@')) {
+            await dmRooms.remember(platformId.slice('matrix:'.length), matrixAdapter.decodeThreadId(threadId).roomID);
+          }
+          await origOnInbound(platformId, threadId, message);
+          // The host may have just registered this room. It must stay a group
+          // even if members leave until only one is left.
+          if (message.isGroup) await groupRooms.refresh();
         },
+        onAction: (questionId, selectedOption, userId, address) =>
+          hostConfig.onAction(questionId, selectedOption, withChannelPrefix(userId), address),
       });
+
+      // Crypto is initialised now. Persist right away, then every minute.
+      // wrapWithSaveBeforeRequests already saves whatever others can depend on;
+      // this covers the rest, such as rooms the bot only reads.
+      await persistCrypto('setup');
+      if (!persistTimer) {
+        persistTimer = setInterval(() => void persistCrypto('interval'), CRYPTO_PERSIST_INTERVAL_MS);
+        persistTimer.unref?.();
+      }
 
       // Wait for Matrix sync to reach PREPARED state before returning from setup.
       // Without this, the host's delivery poll and sweep timer start immediately
@@ -209,6 +353,7 @@ registerChannelAdapter('matrix', {
           if ((matrixAdapter as unknown as { liveSyncReady?: boolean }).liveSyncReady) {
             log.info('Matrix sync ready');
             clearInterval(check);
+            void persistCrypto('sync-ready');
             resolve();
           }
         }, 500);
@@ -217,6 +362,16 @@ registerChannelAdapter('matrix', {
           resolve();
         }, 30_000);
       });
+    };
+
+    // Final flush on shutdown, before the client stops, so keys uploaded since
+    // the last tick are on disk. The host awaits teardown before exiting.
+    const origTeardown = bridge.teardown.bind(bridge);
+    bridge.teardown = async () => {
+      if (persistTimer) clearInterval(persistTimer);
+      persistTimer = null;
+      await persistCrypto('teardown');
+      await origTeardown();
     };
 
     return bridge;
