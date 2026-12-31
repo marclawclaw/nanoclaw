@@ -241,7 +241,7 @@ CREATE INDEX idx_pending_approvals_action_status ON pending_approvals(action, st
 ```
 
 - `status`: `pending` | `approved` | `rejected` | `expired`.
-- `platform_message_id` lets the host edit the admin card in place after a decision.
+- `platform_message_id` lets the host edit the admin card in place after a decision, and match a reaction on the card to its approval.
 - Access layer: `src/db/sessions.ts`; sweep + delivery: `src/gateway-approval-coordinator.ts`.
 
 ### 1.12 `unregistered_senders`
