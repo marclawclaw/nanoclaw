@@ -370,8 +370,8 @@ A credentialed API call must succeed before an agent reports success. A 401 or
 
 Iron supplies its official operator console for any hostname. It does not currently
 provide a single-use account onboarding link; this contract does not pretend it does.
-OneCLI can return its configured `ONECLI_CONSOLE_URL`; native connect_url responses
-remain valid. No dashboard location is guessed from an API server address.
+OneCLI can return its configured `ONECLI_CONSOLE_URL`; the link in its own error
+responses remains valid. No dashboard location is guessed from an API server address.
 
 ### Operator-approved REST reads
 

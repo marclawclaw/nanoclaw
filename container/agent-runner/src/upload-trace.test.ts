@@ -6,7 +6,7 @@ import { getPendingMessages } from './db/messages-in.js';
 import type { MessageInRow } from './db/messages-in.js';
 import { MockProvider } from './providers/mock.js';
 import { runPollLoop } from './poll-loop.js';
-import { isUploadTraceCommand } from './upload-trace.js';
+import { isUploadTraceCommand, notSignedInMessage } from './upload-trace.js';
 
 beforeEach(() => {
   initTestSessionDb();
@@ -30,6 +30,26 @@ describe('isUploadTraceCommand', () => {
     expect(isUploadTraceCommand(make('/upload'))).toBe(false);
     expect(isUploadTraceCommand(make('/clear'))).toBe(false);
     expect(isUploadTraceCommand({ content: 'not json' } as MessageInRow)).toBe(false);
+  });
+});
+
+describe('notSignedInMessage', () => {
+  it('shows the link the gateway returned', () => {
+    const page = 'https://onecli.example.test/v/v1';
+    expect(notSignedInMessage(JSON.stringify({ error: 'no_service', url: `${page}?add=huggingface.co` }))).toContain(
+      `gateway here: ${page}?add=huggingface.co`,
+    );
+    // Before OneCLI 3.5: the key form, for the whole host.
+    expect(
+      notSignedInMessage(JSON.stringify({ secret_url: `${page}?host=huggingface.co&path=/api/whoami-v2` })),
+    ).toContain(`gateway here: ${page}?host=huggingface.co&path=\n`);
+    expect(notSignedInMessage(JSON.stringify({ manage_url: page }))).toContain(`gateway here: ${page}`);
+  });
+
+  it('names the host when no link came back', () => {
+    for (const body of ['', '<html>', JSON.stringify({ error: 'Invalid credentials' })]) {
+      expect(notSignedInMessage(body)).toContain('for host huggingface.co');
+    }
   });
 });
 
