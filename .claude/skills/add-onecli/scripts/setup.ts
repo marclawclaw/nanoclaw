@@ -527,9 +527,10 @@ export function readConsoleLogin(file = consoleLoginFile()): { email: string; pa
 }
 
 /**
- * The install's vault: the one `.env` names, else the one named NanoClaw.
- * After an upgrade from 1.x, the vault OneCLI moved this install's model
- * credentials into (it keeps their ids). Else a new NanoClaw vault.
+ * The install's vault: the one `.env` names. After an upgrade from 1.x, the
+ * vault OneCLI moved this install's model credentials into (it keeps their
+ * ids), or else the keys its 1.x agents held. Else the one named NanoClaw, or
+ * a new one: another install on this OneCLI may have made it.
  */
 export async function resolveVault(
   client: OneCLI,
@@ -546,6 +547,38 @@ export async function resolveVault(
   }
   const vaults = [];
   for await (const vault of client.vaults.iterate()) vaults.push(vault);
+  if (opts.legacyInstall) {
+    const recorded = new Set(Object.values(readProviderCredentials(opts.dataDir).providers).flat());
+    const held = new Set(Object.values(readLegacyGrants(opts.dataDir)?.groups ?? {}).flatMap((g) => g.serviceIds));
+    const contents: Array<{ id: string; name: string; services: Array<{ id: string; name: string }> }> = [];
+    for (const { id, name } of vaults) {
+      const services: Array<{ id: string; name: string }> = [];
+      for await (const service of client.services.iterate(id)) services.push(service);
+      contents.push({ id, name, services });
+    }
+    // Ids are this install's own; names are only the ones any NanoClaw setup saves.
+    const counts: Array<(services: Array<{ id: string; name: string }>) => number> = [
+      (services) => services.filter((service) => recorded.has(service.id)).length,
+      (services) => services.filter((service) => held.has(service.id)).length,
+      (services) =>
+        ['claude', 'codex', 'opencode', 'cursor'].reduce(
+          (sum, provider) => sum + savedProviderCredentials(provider, services).ids.length,
+          0,
+        ),
+    ];
+    for (const count of counts) {
+      const holders = contents
+        .map(({ id, name, services }) => ({ id, name, count: count(services) }))
+        .filter((holder) => holder.count)
+        .sort((x, y) => y.count - x.count);
+      if (holders.length > 1) {
+        log.warn('This install’s credentials are in more than one OneCLI vault; using the one with the most', {
+          vaults: holders.map((holder) => holder.name),
+        });
+      }
+      if (holders.length) return { id: holders[0].id, name: holders[0].name, how: 'upgraded' };
+    }
+  }
   const named = vaults.filter((vault) => vault.name === VAULT_NAME);
   if (named.length === 1) return { id: named[0].id, name: named[0].name, how: 'named' };
   if (named.length > 1) {
@@ -553,28 +586,6 @@ export async function resolveVault(
       'onecli_vault_ambiguous',
       `More than one OneCLI vault is named ${VAULT_NAME}. Rename the ones this install does not use, or set ONECLI_VAULT_ID in .env, and run setup again.`,
     );
-  }
-  if (opts.legacyInstall) {
-    const recorded = new Set(Object.values(readProviderCredentials(opts.dataDir).providers).flat());
-    const holders: Array<{ id: string; name: string; count: number }> = [];
-    for (const vault of vaults) {
-      const services: Array<{ id: string; name: string }> = [];
-      for await (const service of client.services.iterate(vault.id)) services.push(service);
-      const count = recorded.size
-        ? services.filter((service) => recorded.has(service.id)).length
-        : ['claude', 'codex', 'opencode', 'cursor'].reduce(
-            (sum, provider) => sum + savedProviderCredentials(provider, services).ids.length,
-            0,
-          );
-      if (count) holders.push({ id: vault.id, name: vault.name, count });
-    }
-    holders.sort((a, b) => b.count - a.count);
-    if (holders.length > 1) {
-      log.warn('This install’s model credentials are in more than one OneCLI vault; using the one with the most', {
-        vaults: holders.map((holder) => holder.name),
-      });
-    }
-    if (holders.length) return { id: holders[0].id, name: holders[0].name, how: 'upgraded' };
   }
   const created = await client.vaults.create({ name: VAULT_NAME });
   return { id: created.id, name: created.name, how: 'created' };
