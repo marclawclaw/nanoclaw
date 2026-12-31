@@ -68,19 +68,19 @@
       "why": "a download pinned by version; no Dependabot ecosystem reads it"
     },
     {
-      "pin": "onecli-gateway=3.3.1",
+      "pin": "onecli-gateway=3.5.1",
       "kind": "version",
       "source": ".claude/skills/add-onecli/versions.json",
       "why": "read by the skill's own scripts; Dependabot does not read versions.json"
     },
     {
-      "pin": "onecli-cli=3.14.1",
+      "pin": "onecli-cli=3.25.0",
       "kind": "version",
       "source": ".claude/skills/add-onecli/versions.json",
       "why": "read by the skill's own scripts; Dependabot does not read versions.json"
     },
     {
-      "pin": "onecli-sdk=4.6.0",
+      "pin": "onecli-sdk=4.11.0",
       "kind": "version",
       "source": ".claude/skills/add-onecli/versions.json",
       "why": "read by the skill's own scripts; Dependabot does not read versions.json"

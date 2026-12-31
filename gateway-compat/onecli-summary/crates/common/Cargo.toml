@@ -1,0 +1,12 @@
+# The git and json modules of apps/gateway/crates/common of the OneCLI release
+# in upstream.json, which the summary crate reads git requests with.
+# Sources: prepare.py.
+[package]
+name = "common"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+serde_json = "=1.0.149"
