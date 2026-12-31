@@ -87,6 +87,30 @@ describe('readLegacyGateway', () => {
     expect(JSON.stringify(read)).not.toContain('never read');
   });
 
+  it('gives a selective agent of a gateway older than grants only its assigned secrets', async () => {
+    const unknown = () => json({ error: { type: 'invalid_request_error', message: 'Unrecognized request URL' } }, 404);
+    let assigned = () => json(['sec-tavily', 'sec-deleted']);
+    const fetchImpl = (async (url: string | URL | Request) => {
+      const { pathname } = new URL(String(url));
+      if (pathname === '/v1/secrets')
+        return json([
+          { id: 'sec-claude', name: 'Anthropic' },
+          { id: 'sec-tavily', name: 'Tavily' },
+        ]);
+      if (pathname === '/v1/connections') return json([{ id: 'conn-gh', provider: 'github' }]);
+      if (pathname === '/v1/agents')
+        return json([{ id: 'a1', identifier: 'ag-side', name: 'side', secretMode: 'selective' }]);
+      return pathname === '/v1/agents/a1/secrets' ? assigned() : unknown();
+    }) as typeof fetch;
+    const held = async () =>
+      (await readLegacyGateway('http://legacy.test', {}, fetchImpl)).groups['ag-side'].serviceIds;
+    expect(await held()).toEqual(['sec-tavily']);
+    assigned = unknown;
+    expect(await held()).toEqual([]);
+    assigned = () => json({}, 500);
+    await expect(held()).rejects.toThrow('returned 500');
+  });
+
   it('fails on a grants answer that is not ok, so no partial copy is saved', async () => {
     const { fetchImpl } = legacyApi({ a1: json({}, 500), a2: json({ secrets: [] }), a3: json({ secrets: [] }) });
     await expect(readLegacyGateway('http://legacy.test', {}, fetchImpl)).rejects.toThrow('returned 500');
