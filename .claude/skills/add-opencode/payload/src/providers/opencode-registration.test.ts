@@ -62,12 +62,14 @@ describe('OpenCode host payload', () => {
         NO_PROXY: 'internal.example',
         no_proxy: 'lower.example',
         ANTHROPIC_BASE_URL: 'http://localhost:8891/v1',
+        OPENCODE_SERVER_START_TIMEOUT_MS: '120000',
       }),
     );
     expect(contribution.env).toMatchObject({
       OPENCODE_MODEL: 'openai/test-model',
       NO_PROXY: 'internal.example,127.0.0.1,localhost',
       no_proxy: 'lower.example,127.0.0.1,localhost',
+      OPENCODE_SERVER_START_TIMEOUT_MS: '120000',
     });
     expect(contribution.mounts).toEqual([]);
     expect(fs.existsSync(context().sessionDir)).toBe(false);

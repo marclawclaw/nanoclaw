@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach, beforeEach, mock } from 'bun:test';
+import { describe, it, expect, afterEach, beforeEach, jest, mock } from 'bun:test';
 import * as realChildProcess from 'child_process';
 import { EventEmitter } from 'events';
 import fs from 'fs';
@@ -11,6 +11,8 @@ type SpawnCall = { command: string; options: { cwd: string; env: NodeJS.ProcessE
 const spawnCalls: SpawnCall[] = [];
 let configFolderModeAtSpawn: number | undefined;
 let configFolderToInspect: string | undefined;
+// How long the faked server takes to print its listening line.
+let listenDelayMs = 0;
 
 // `spawnOpencodeServer` runs OpenCode in /workspace/agent, which only exists in
 // the container, so the spawn is faked. The suite runs with `bun test --isolate`,
@@ -22,10 +24,15 @@ mock.module('child_process', () => ({
     if (configFolderToInspect && fs.existsSync(configFolderToInspect)) {
       configFolderModeAtSpawn = fs.statSync(configFolderToInspect).mode & 0o777;
     }
-    const fakeProcess = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
-    queueMicrotask(() =>
-      fakeProcess.stdout.emit('data', Buffer.from('opencode server listening on http://127.0.0.1:4096\n')),
-    );
+    const fakeProcess = Object.assign(new EventEmitter(), {
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+      kill: () => true,
+    });
+    const announce = () =>
+      fakeProcess.stdout.emit('data', Buffer.from('opencode server listening on http://127.0.0.1:4096\n'));
+    if (listenDelayMs > 0) setTimeout(announce, listenDelayMs);
+    else queueMicrotask(announce);
     return fakeProcess;
   },
 }));
@@ -39,6 +46,7 @@ const ENV_KEYS = [
   'OPENCODE_MODEL_CONTEXT_LIMIT',
   'OPENCODE_MODEL_OUTPUT_LIMIT',
   'OPENCODE_MODEL_INPUT_MODALITIES',
+  'OPENCODE_SERVER_START_TIMEOUT_MS',
   'HOME',
   'XDG_DATA_HOME',
   'XDG_CONFIG_HOME',
@@ -503,8 +511,10 @@ describe('spawnOpencodeServer', () => {
     spawnCalls.length = 0;
     configFolderModeAtSpawn = undefined;
     configFolderToInspect = undefined;
+    listenDelayMs = 0;
   });
   afterEach(() => {
+    jest.useRealTimers();
     makeWritableAgain(root);
     fs.rmSync(root, { recursive: true, force: true });
   });
@@ -526,5 +536,45 @@ describe('spawnOpencodeServer', () => {
     expect(configFolderModeAtSpawn).toBe(readOnlyFolderMode());
     expect(spawnCalls[0].options.env.HOME).toBe(home);
     expect(spawnCalls[0].options.env.OPENCODE_CONFIG_CONTENT).toBe(JSON.stringify({ model: 'test/model' }));
+  });
+
+  describe('start timeout', () => {
+    beforeEach(() => {
+      process.env.HOME = path.join(root, 'home');
+      process.env.XDG_DATA_HOME = path.join(root, 'data');
+      delete process.env.XDG_CONFIG_HOME;
+      delete process.env.OPENCODE_SERVER_START_TIMEOUT_MS;
+      jest.useFakeTimers();
+    });
+
+    async function startServer(listenAfterMs: number): Promise<string> {
+      const { spawnOpencodeServer } = await import('./opencode.js');
+      listenDelayMs = listenAfterMs;
+      const started = spawnOpencodeServer({ model: 'test/model' }).then(
+        ({ url }) => url,
+        (error: Error) => error.message,
+      );
+      jest.advanceTimersByTime(listenAfterMs);
+      return started;
+    }
+
+    const LISTENING = 'http://127.0.0.1:4096';
+    const timedOut = (ms: number) => `Timeout waiting for OpenCode server to start after ${ms}ms`;
+
+    it('waits for a slow host by default, and still gives up before the host kills the claim', async () => {
+      expect(await startServer(40_000)).toBe(LISTENING);
+      expect(await startServer(50_000)).toBe(timedOut(45_000));
+    });
+
+    it('follows OPENCODE_SERVER_START_TIMEOUT_MS', async () => {
+      process.env.OPENCODE_SERVER_START_TIMEOUT_MS = '120000';
+      expect(await startServer(110_000)).toBe(LISTENING);
+      expect(await startServer(130_000)).toBe(timedOut(120_000));
+    });
+
+    it('keeps the default when the override is not a positive integer', async () => {
+      process.env.OPENCODE_SERVER_START_TIMEOUT_MS = '2m';
+      expect(await startServer(50_000)).toBe(timedOut(45_000));
+    });
   });
 });
