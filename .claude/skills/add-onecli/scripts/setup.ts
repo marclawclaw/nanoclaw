@@ -369,8 +369,7 @@ async function readError(res: Response): Promise<string> {
 
 /**
  * Make a managing key as the install's owner: sign in with the saved login
- * (or sign up when nobody owns the install yet), confirm the password (a key
- * needs a sign-in confirmed in the last ten minutes), make the key, sign out.
+ * (or sign up when nobody owns the install yet), make the key, sign out.
  * Only an install with nobody in it lets anyone sign up; any other answers
  * SIGNUP_ONE_PERSON. A saved login that no longer signs in is tried as a
  * sign-up, for a run that saved it but never reached OneCLI.
@@ -418,8 +417,10 @@ export async function createOwnerKey(
   let cookie = cookieOf(entered);
   if (!cookie) throw new Error('OneCLI sign-in set no session cookie');
   try {
-    let confirmed = await call('/v2/session/confirmation', { password: login.password }, cookie);
-    if (confirmed.status === 401) {
+    const create = () =>
+      call('/v2/keys', { name: keyName, permissions: ['manage', 'approve'], expiresInDays: null }, cookie);
+    let created = await create();
+    if (created.status === 401) {
       // On an install upgraded from OneCLI 1.x, the first signed-in request
       // hands the 1.x data to this person, and that request itself answers
       // `unauthenticated`. A new sign-in is the adopted person's.
@@ -428,12 +429,8 @@ export async function createOwnerKey(
       if (!again.ok) throw new Error(`OneCLI sign-in failed: ${await readError(again)}`);
       cookie = cookieOf(again);
       if (!cookie) throw new Error('OneCLI sign-in set no session cookie');
-      confirmed = await call('/v2/session/confirmation', { password: login.password }, cookie);
+      created = await create();
     }
-    if (confirmed.status !== 204) throw new Error(`OneCLI password confirmation failed: ${await readError(confirmed)}`);
-    const create = () =>
-      call('/v2/keys', { name: keyName, permissions: ['manage', 'approve'], expiresInDays: null }, cookie);
-    let created = await create();
     if (created.status === 409) {
       // This install's key from a run that stopped before saving it: nobody
       // holds it. Revoke it and make the one this run keeps.
