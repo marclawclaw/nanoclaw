@@ -52,8 +52,10 @@ async function isUnknownRoute(res: Response): Promise<boolean> {
 }
 
 /**
- * Read every agent's grants from a OneCLI 1.x API. An agent in `all` mode, or
- * on a gateway older than grants (1.43 and older), could use everything.
+ * Read every agent's grants from a OneCLI 1.x API. An agent in `all` mode
+ * could use everything. On a gateway older than grants (1.43 and older), a
+ * `selective` agent had only the secrets assigned to it; its apps are not
+ * readable there, so setup lists them as granted to no group.
  */
 export async function readLegacyGateway(
   baseUrl: string,
@@ -91,8 +93,16 @@ export async function readLegacyGateway(
     const name = String(agent.name ?? agent.identifier);
     const res = await get(`/v1/agents/${encodeURIComponent(agent.id)}/grants`);
     if (res.status === 404 && (await isUnknownRoute(res.clone()))) {
-      // A gateway older than grants: every agent got everything.
-      groups[agent.identifier] = { name, serviceIds: everything };
+      let serviceIds = everything;
+      if (agent.secretMode === 'selective') {
+        const assigned = await get(`/v1/agents/${encodeURIComponent(agent.id)}/secrets`);
+        const known = assigned.ok || !(await isUnknownRoute(assigned.clone()));
+        if (known && !assigned.ok) throw new Error(`GET /v1/agents/${agent.id}/secrets returned ${assigned.status}`);
+        const rows: unknown = known ? await assigned.json() : [];
+        if (!Array.isArray(rows)) throw new Error(`GET /v1/agents/${agent.id}/secrets did not return a list`);
+        serviceIds = rows.filter((id): id is string => typeof id === 'string' && id in services);
+      }
+      groups[agent.identifier] = { name, serviceIds };
       continue;
     }
     if (!res.ok) throw new Error(`GET /v1/agents/${agent.id}/grants returned ${res.status}`);
