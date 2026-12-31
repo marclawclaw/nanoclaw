@@ -210,9 +210,10 @@ export function withProviderEnv(contribution: OneCLIContribution, baseUrl = anth
  * gateway puts the real one on the wire, so a Claude agent gets a placeholder
  * of its key's kind, as OneCLI 1.x's container config gave it: a Claude
  * subscription token needs CLAUDE_CODE_OAUTH_TOKEN (the gateway replaces its
- * Authorization header), an API key ANTHROPIC_API_KEY. The key is the one the
- * gateway injects (a vault key before an org key, then the lowest id), and
- * OneCLI keeps its kind as metadata. A custom endpoint gets its own
+ * Authorization header), an API key ANTHROPIC_API_KEY. The kind matters to a
+ * gateway before 3.5, which injects a vault key before an org key, then the
+ * lowest id; 3.5 tries every key in an order of its own and fits the header to
+ * each. OneCLI keeps a key's kind as metadata. A custom endpoint gets its own
  * (withProviderEnv). An unreachable API stops the spawn.
  */
 export async function claudeAuthEnv(
