@@ -8,6 +8,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const calls: string[] = [];
+let persistImpl: () => Promise<void> = async () => {};
+let request: (path: string, body?: string) => Promise<unknown> = async () => undefined;
+let initializeAdapter = false;
 let restoreImpl: () => Promise<boolean> = async () => true;
 let registration: { factory: () => unknown } | undefined;
 
@@ -27,12 +30,28 @@ vi.mock('./matrix-idb-persist.js', () => ({
     calls.push('restore');
     return restoreImpl();
   },
-  persistCryptoStore: async () => {
-    calls.push('persist');
+  persistCryptoStore: async (_path: string, opts?: { skipAccountOnly?: boolean }) => {
+    calls.push(opts?.skipAccountOnly ? 'persist unless only the account changed' : 'persist');
+    await persistImpl();
   },
 }));
 vi.mock('@beeper/chat-adapter-matrix', () => ({
   createMatrixAdapter: () => ({
+    client: null as unknown,
+    // Like the real adapter: a new client, crypto on it, then it can upload.
+    async initialize() {
+      const http = {
+        authedRequest: async (_method: string, path: string, _query?: unknown, _body?: string) => {
+          calls.push(`request ${path}`);
+          return 'response';
+        },
+      };
+      this.client = { http };
+      await this.maybeInitE2EE();
+      request = (path, body) => http.authedRequest('POST', path, undefined, body);
+      await http.authedRequest('POST', '/_matrix/client/v3/keys/query');
+    },
+    async maybeInitE2EE() {},
     liveSyncReady: true,
     postMessage: async () => undefined,
     editMessage: async () => undefined,
@@ -42,9 +61,10 @@ vi.mock('@beeper/chat-adapter-matrix', () => ({
   }),
 }));
 vi.mock('./chat-sdk-bridge.js', () => ({
-  createChatSdkBridge: () => ({
+  createChatSdkBridge: ({ adapter }: { adapter: { initialize(chat: unknown): Promise<void> } }) => ({
     setup: async () => {
       calls.push('adapter setup (initRustCrypto)');
+      if (initializeAdapter) await adapter.initialize({ getState: () => ({ get: async () => null }) });
     },
     teardown: async () => {
       calls.push('adapter teardown (client stops)');
@@ -65,6 +85,8 @@ async function loadBridge(): Promise<Bridge> {
 beforeEach(() => {
   calls.length = 0;
   restoreImpl = async () => true;
+  persistImpl = async () => {};
+  initializeAdapter = false;
 });
 
 afterEach(() => {
@@ -116,5 +138,69 @@ describe('matrix crypto store lifecycle', () => {
 
     await vi.advanceTimersByTimeAsync(5 * 60_000);
     expect(calls).toEqual(['persist', 'adapter teardown (client stops)']);
+  });
+
+  describe('requests to the homeserver', () => {
+    const UPLOAD = '/_matrix/client/v3/keys/upload';
+    // Each of these shows the server or a recipient state that a kill must not take back.
+    const REQUESTS = [
+      UPLOAD,
+      '/_matrix/client/v3/sync',
+      '/_matrix/client/v3/sendToDevice/m.room.encrypted/txn1',
+      '/_matrix/client/v3/rooms/!r:example.org/send/m.room.encrypted/txn2',
+    ];
+
+    async function running(): Promise<Bridge> {
+      initializeAdapter = true;
+      const bridge = await loadBridge();
+      await bridge.setup({ onInbound: () => {} });
+      await new Promise((r) => setTimeout(r)); // the sync-ready persist
+      calls.length = 0;
+      return bridge;
+    }
+
+    it.each(REQUESTS)('saves the store before %s leaves', async (path) => {
+      const bridge = await running();
+      let saved!: () => void;
+      persistImpl = () => new Promise((r) => (saved = r));
+      const response = request(path);
+      await new Promise((r) => setTimeout(r));
+      const persist = path === UPLOAD ? 'persist' : 'persist unless only the account changed';
+      expect(calls).toEqual([persist]); // still saving: nothing has left
+      saved();
+      expect(await response).toBe('response');
+      expect(calls).toEqual([persist, `request ${path}`]);
+
+      persistImpl = async () => {};
+      await bridge.teardown();
+    });
+
+    it('saves the account once for an upload the SDK repeats, and again for new keys', async () => {
+      const bridge = await running();
+      for (const body of ['keys 1', 'keys 1', 'keys 2']) await request(UPLOAD, body);
+      expect(calls.filter((c) => c.startsWith('persist'))).toEqual([
+        'persist',
+        'persist unless only the account changed',
+        'persist',
+      ]);
+      await bridge.teardown();
+    });
+
+    it('does not upload keys it could not save, but keeps syncing and sending', async () => {
+      const bridge = await running();
+      persistImpl = async () => {
+        throw new Error('disk full');
+      };
+      for (const path of REQUESTS) {
+        if (path === UPLOAD) await expect(request(path)).rejects.toThrow('disk full');
+        else expect(await request(path)).toBe('response');
+      }
+      expect(calls).not.toContain(`request ${UPLOAD}`);
+
+      persistImpl = async () => {};
+      await request(UPLOAD);
+      expect(calls.at(-1)).toBe(`request ${UPLOAD}`);
+      await bridge.teardown();
+    });
   });
 });
