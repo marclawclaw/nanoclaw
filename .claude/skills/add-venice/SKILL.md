@@ -69,6 +69,9 @@ matters for a personal assistant:
 The picker shows `private` or `anonymized` beside each model, and typing either
 word filters by it.
 
+Models named `e2ee-…` run in a hardware-isolated enclave, but OpenCode does not
+encrypt prompts for them, so do not describe the chat as end-to-end encrypted.
+
 ## 4. Switch a group over
 
 Restart the host so it loads the new backend, then pick a group:
