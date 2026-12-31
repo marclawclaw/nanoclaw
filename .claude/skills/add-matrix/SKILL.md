@@ -26,6 +26,7 @@ src/channels/matrix-registration.test.ts
 src/channels/matrix-idb-persist.ts
 src/channels/matrix-idb-persist.test.ts
 src/channels/matrix-crypto-lifecycle.test.ts
+src/channels/matrix-timeline-cap.test.ts
 ```
 
 `matrix-idb-persist.ts` keeps the bot's end-to-end encryption keys across
@@ -40,24 +41,33 @@ is already present). This one line is the skill's only reach-in into core:
 import './matrix.js';
 ```
 
-### 3. Configure the ESM patch
+### 3. Configure the patches
 
 The published adapter references `matrix-js-sdk/lib/...` without `.js`
-extensions, which fails under Node 22 strict ESM resolution. Register the
-committed pnpm patch before installing the package. pnpm reapplies it after
-every install and fails if the pinned package drifts away from the patch:
+extensions, which fails under Node 22 strict ESM resolution. The adapter's
+`matrix-js-sdk` also keeps every event of a room in memory for as long as the
+process runs; its patch keeps the newest 200 per room. Register both committed
+pnpm patches before installing the package. pnpm reapplies them after every
+install and fails if a pinned package drifts away from its patch:
 
 ```nc:copy
 patches/@beeper__chat-adapter-matrix@0.2.0.patch
+patches/matrix-js-sdk@41.9.0.patch
 ```
 
+The adapter asks for `matrix-js-sdk@^41.0.0`, so the override below pins the
+version the patch was made for. To move to another version, port the patch and
+change the override and the patch key together.
+
 Re-runs only: the step below skips an adapter that is already installed, so this
-`pnpm add` moves it to 0.2.0 with the patch. A fresh install gets the patch
+`pnpm add` moves it to 0.2.0 with the patches. A fresh install gets the patches
 from the step below (pnpm rejects a patch for a package that isn't installed
 yet):
 
 ```nc:run effect:refresh
 pnpm pkg set 'pnpm.patchedDependencies[@beeper/chat-adapter-matrix@0.2.0]=patches/@beeper__chat-adapter-matrix@0.2.0.patch'
+pnpm pkg set 'pnpm.overrides[@beeper/chat-adapter-matrix>matrix-js-sdk]=41.9.0'
+pnpm pkg set 'pnpm.patchedDependencies[matrix-js-sdk@41.9.0]=patches/matrix-js-sdk@41.9.0.patch'
 if node -e 'const p = require("./package.json"); process.exit(p.dependencies?.["@beeper/chat-adapter-matrix"] || p.devDependencies?.["@beeper/chat-adapter-matrix"] ? 0 : 1)'; then pnpm add @beeper/chat-adapter-matrix@0.2.0; fi
 ```
 
@@ -87,13 +97,15 @@ pnpm run build
 node --input-type=module -e 'await import("@beeper/chat-adapter-matrix")'
 ```
 ```nc:run effect:test
-pnpm exec vitest run src/channels/matrix-registration.test.ts src/channels/matrix-idb-persist.test.ts src/channels/matrix-crypto-lifecycle.test.ts
+pnpm exec vitest run src/channels/matrix-registration.test.ts src/channels/matrix-idb-persist.test.ts src/channels/matrix-crypto-lifecycle.test.ts src/channels/matrix-timeline-cap.test.ts
 ```
 
 `matrix-registration.test.ts` imports the real channel barrel and asserts the
 registry contains `matrix`. It goes red if the import line is deleted or drifts,
 if the barrel fails to evaluate, or if `@beeper/chat-adapter-matrix` isn't
 installed (the import throws) — so it also covers the dependency from step 4.
+`matrix-timeline-cap.test.ts` runs the adapter on its own `matrix-js-sdk` and goes
+red if the timeline patch isn't applied.
 
 End-to-end message delivery against a real Matrix homeserver is verified
 manually once the service is running — see Next Steps.
