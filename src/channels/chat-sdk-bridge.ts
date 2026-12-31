@@ -36,6 +36,7 @@ import { CardTooLongError, cardQuestionTooLong, normalizeOptions, type Normalize
 import type { ChannelAdapter, ChannelDefaults, ChannelSetup, HistoryLine, InboundMessage } from './adapter.js';
 import { INSTANCE_KEY_RE } from './channel-registry.js';
 import { resolveQuestionRender, dispatchQuestionAction } from './question-render-registry.js';
+import { getPendingApprovalByCardMessage } from '../db/sessions.js';
 
 /** Adapter with optional gateway support (e.g., Discord). */
 interface GatewayAdapter extends Adapter {
@@ -502,6 +503,25 @@ function resolveSelectedOption(
     if (render.options[idx]) return render.options[idx].value;
   }
   return candidate;
+}
+
+const APPROVE_REACTIONS = new Set(['✅', '👍', 'check', 'white_check_mark', 'thumbs_up', 'thumbsup', '+1']);
+const REJECT_REACTIONS = new Set(['❌', '👎', 'x', 'thumbs_down', 'thumbsdown', '-1']);
+/** Emoji variation selectors and skin tones: Element sends "👍" + U+FE0F, Slack "+1::skin-tone-3". */
+const REACTION_MODIFIERS = /\uFE0E|\uFE0F|[\u{1F3FB}-\u{1F3FF}]|::skin-tone-\d/gu;
+
+/** The approval option a reaction stands for, from its raw key or its Chat SDK name; null for any other emoji. */
+export function approvalReactionDecision(
+  emojiName: string | undefined,
+  rawEmoji: string | undefined,
+): 'approve' | 'reject' | null {
+  for (const raw of [rawEmoji, emojiName]) {
+    const key = raw?.replace(REACTION_MODIFIERS, '').trim();
+    if (!key) continue;
+    if (APPROVE_REACTIONS.has(key)) return 'approve';
+    if (REJECT_REACTIONS.has(key)) return 'reject';
+  }
+  return null;
 }
 
 interface TerminalApprovalCard {
@@ -1095,6 +1115,38 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         );
       });
 
+      // A reaction on an approval card is a click on its Approve or Reject, for
+      // channels that show the card without buttons (Matrix). The SDK drops the
+      // bot's own reactions; who may decide is checked where clicks are.
+      chat.onReaction(async (event) => {
+        if (!event.added) return;
+        const decision = approvalReactionDecision(event.emoji?.name, event.rawEmoji);
+        if (!decision) return;
+        // A Matrix DM's chat is keyed by its room or by its user: accept the card under either.
+        const approval = await getPendingApprovalByCardMessage(adapter.name, instanceKey, event.messageId, [
+          adapter.channelIdFromThreadId(event.threadId),
+          event.threadId,
+        ]);
+        if (!approval) return;
+        await resolveClick(
+          {
+            questionId: approval.approval_id,
+            tail: decision,
+            value: decision,
+            userId: event.user?.userId || '',
+            actorName: event.user?.userName || event.user?.fullName || '',
+            messageId: event.messageId,
+            threadId: event.threadId,
+            address: {
+              instance: instanceKey,
+              messageId: event.messageId,
+              platformId: approval.platform_id ?? undefined,
+            },
+          },
+          { notePrivately: (text) => tellPrivately(event, text) },
+        );
+      });
+
       await chat.initialize();
 
       // Test seam: unit tests drive the SDK's public process* dispatchers
@@ -1458,7 +1510,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
 }
 
 /** Only the clicker sees it; nothing is posted where the channel has no private message (no DM fallback). */
-async function tellPrivately(event: ActionEvent, text: string): Promise<void> {
+async function tellPrivately(event: Pick<ActionEvent, 'thread' | 'user'>, text: string): Promise<void> {
   try {
     await event.thread?.postEphemeral(event.user, text, { fallbackToDM: false });
     // eslint-disable-next-line no-catch-all/no-catch-all -- a failed note leaves the card as it is either way
