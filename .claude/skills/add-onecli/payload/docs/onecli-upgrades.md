@@ -34,7 +34,7 @@ From 3.0 on, the API names its version (`curl -s "$(env_get ONECLI_URL)/v1/healt
 
 From 3.0 on, OneCLI has vaults, services and agent sessions in place of agents, secrets and grants. The first 3.x OneCLI moves the data: each secret and app connection becomes a service with the same id, each old agent becomes an ended agent session, and each workspace becomes a vault. The move does not keep which agent held which key, and it sets a key that only some agents held to **Ask** (a person approves each call). So NanoClaw saves each agent group's grants first, and its setup gives every group the same services afterwards.
 
-Start from **OneCLI 1.45.0**, the previous pin. On an older 1.x, first follow [the 1.45 guide](https://github.com/nanocoai/nanoclaw/blob/eab515915d922f7d9ae3d9d70af8bb6cdfa45e18/.claude/skills/add-onecli/payload/docs/onecli-upgrades.md) to 1.45.0. On a OneCLI shared by several NanoClaw installs, every one of them does steps 1 to 3 before anyone does step 4.
+Any 1.x or 2.x goes straight to the pin: the installer makes the steps between. On a OneCLI shared by several NanoClaw installs, every one of them does steps 1 to 3 before anyone does step 4.
 
 Anything else on this host that runs as a 1.x agent, such as a service started with `onecli run --agent <name>`, stops working: the move ends the 1.x agents, and the current onecli CLI has no `--agent`. Give each one its own agent session (`onecli sessions create`) and run it with that session's token in `ONECLI_AGENT_TOKEN`.
 
