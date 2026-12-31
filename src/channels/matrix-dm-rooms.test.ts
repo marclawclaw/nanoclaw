@@ -35,6 +35,7 @@ vi.mock('./chat-sdk-bridge.js', () => ({
       await adapter.initialize({ getState: () => state });
       fake.onInbound = hostConfig.onInbound;
     },
+    teardown: async () => undefined,
   }),
 }));
 
@@ -68,10 +69,15 @@ async function start(rooms: Record<string, FakeRoom>) {
   const decodeThreadId = (threadId: string) => ({ roomID: decodeURIComponent(threadId.split(':')[1]) });
   fake.adapter = {
     client: {
+      getCrypto: () => undefined,
+      getStateEvent: async () => {
+        throw Object.assign(new Error('Event not found.'), { errcode: 'M_NOT_FOUND', httpStatus: 404 });
+      },
       getRoom: (id: string) => {
         const room = rooms[id];
         if (!room) return null;
         return {
+          hasEncryptionStateEvent: () => false,
           getJoinedMemberCount: () => room.members.length,
           getJoinedMembers: () => room.members.map((userId) => ({ userId })),
           getMyMembership: () => room.membership ?? 'join',
@@ -82,6 +88,8 @@ async function start(rooms: Record<string, FakeRoom>) {
     liveSyncReady: true,
     initialize: async () => undefined,
     postMessage,
+    editMessage: async () => undefined,
+    extractAttachments: () => [],
     startTyping: async () => undefined,
     openDM,
     decodeThreadId,
