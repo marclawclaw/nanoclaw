@@ -466,6 +466,39 @@ describe('resolveVault', () => {
     });
   });
 
+  it('after an upgrade, finds keys saved under other names by what the 1.x agents held', async () => {
+    saveLegacyGrants(data(), {
+      groups: { g1: { name: 'Main', serviceIds: ['svc-x', 'svc-t'] } },
+      services: { 'svc-x': { name: 'My Claude key' }, 'svc-t': { name: 'Tavily' } },
+    });
+    // Another install's vault holds a key under the name every setup saves.
+    const { client, sdk } = fakeClient([nano, work], {
+      'vault-nano': [service({ id: 'svc-other', name: 'Anthropic' })],
+      'vault-work': [service({ id: 'svc-x', name: 'My Claude key' }), service({ id: 'svc-t', name: 'Tavily' })],
+    });
+    expect(await resolveVault(sdk, { legacyInstall: true, dataDir: data() })).toMatchObject({
+      id: 'vault-work',
+      how: 'upgraded',
+    });
+    expect(client.vaults.create).not.toHaveBeenCalled();
+  });
+
+  it('after an upgrade, a vault only named NanoClaw does not hide the one the move made', async () => {
+    await recordProviderCredentials(data(), 'claude', ['svc-claude']);
+    const keys = { 'vault-work': [service({ id: 'svc-claude', name: 'Anthropic' })] };
+    const other = fakeClient([nano, work], keys);
+    expect(await resolveVault(other.sdk, { legacyInstall: true, dataDir: data() })).toMatchObject({
+      id: 'vault-work',
+      how: 'upgraded',
+    });
+    // The 1.x workspace itself was named NanoClaw: still an upgrade, so its groups are converted.
+    const same = fakeClient([nano], { 'vault-nano': keys['vault-work'] });
+    expect(await resolveVault(same.sdk, { legacyInstall: true, dataDir: data() })).toMatchObject({
+      id: 'vault-nano',
+      how: 'upgraded',
+    });
+  });
+
   it('makes a NanoClaw vault otherwise', async () => {
     const holder = { 'vault-work': [service({ id: 'svc-a', name: 'Anthropic' })] };
     for (const legacyInstall of [false, true]) {
