@@ -1,7 +1,3 @@
-/**
- * The bot's access token goes to its homeserver only. Real adapter, as
- * matrix.ts builds it, and a real MatrixClient; only fetch is a stub.
- */
 import fs from 'fs';
 import { createRequire } from 'module';
 import path from 'path';
@@ -46,7 +42,6 @@ async function loadSdk(): Promise<any> {
 
 const fetchMock = vi.fn(async (_url: string | URL, _init?: RequestInit) => new Response('bytes'));
 
-/** Download an attachment with this `url` through the adapter matrix.ts hands to the bridge. */
 async function download(url: string): Promise<Buffer> {
   await import('./matrix.js');
   registration.factory();
