@@ -25,6 +25,8 @@ export interface OneCliCredential {
 
 export interface OneCliCredentialConnection {
   find(options?: { confirmHostChange: (previous: string, next: string) => Promise<boolean> }): Promise<string | null>;
+  /** Whether the entry `find()` read must be saved with its value: `keep()` cannot finish it. */
+  needsValue(): boolean;
   save(value: string, existingId: string | null): Promise<string>;
   keep(existingId: string): Promise<void>;
 }
@@ -147,6 +149,7 @@ export function createOneCliCredentialConnection(
   // A host move is explicit and keeps the granted ID. Revalidate the old
   // descriptor on the final read so an edit during prompts cannot be adopted.
   let expected = descriptor;
+  let needsValue = false;
   const find: OneCliCredentialConnection['find'] = async (options) => {
     const metadata = await request('', 'GET');
     const secret = namedSecret(metadata, descriptor.name);
@@ -170,27 +173,28 @@ export function createOneCliCredentialConnection(
       }
       expected = previous;
     }
-    return findOneCliCredential(metadata, expected);
+    const id = findOneCliCredential(metadata, expected);
+    // OneCLI 3.5 and later refuse a new host or header for a stored key
+    // without its value (422).
+    needsValue =
+      id !== null &&
+      (expected !== descriptor ||
+        (!!descriptor.injectionConfig && !sameInjection(secret?.injectionConfig, descriptor.injectionConfig)));
+    return id;
   };
   const hostUpdate = () =>
     expected.hostPattern === descriptor.hostPattern ? {} : { hostPattern: descriptor.hostPattern };
   return {
     find,
+    needsValue: () => needsValue,
     async keep(existingId) {
-      const metadata = await request('', 'GET');
-      if (findOneCliCredential(metadata, expected) !== existingId) {
+      if ((await find()) !== existingId) {
         throw new Error(`The ${descriptor.name} vault entry changed during setup. Check OneCLI and retry.`);
       }
-      const secret = (metadata as Array<Record<string, unknown>>).find((row) => row.id === existingId)!;
-      const changes = {
-        ...hostUpdate(),
-        ...(descriptor.injectionConfig && !sameInjection(secret.injectionConfig, descriptor.injectionConfig)
-          ? { injectionConfig: descriptor.injectionConfig }
-          : {}),
-      };
-      if (Object.keys(changes).length) {
-        await request(`/${encodeURIComponent(existingId)}`, 'PATCH', changes);
-        expected = descriptor;
+      if (needsValue) {
+        throw new Error(
+          `OneCLI changes where the ${descriptor.name} credential is sent only with its value. Enter the value again.`,
+        );
       }
     },
     async save(value, existingId) {
@@ -276,8 +280,7 @@ export function createProviderCredentialConnection(
   return {
     async find(options) {
       observed = await vault.find(options);
-      // An inline OneCLI entry can always be kept: a host move is a metadata PATCH.
-      return observed === null ? null : { reusable: true };
+      return observed === null ? null : { reusable: !vault.needsValue() };
     },
     async keep() {
       const id = require();

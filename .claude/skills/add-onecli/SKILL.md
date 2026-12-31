@@ -81,8 +81,8 @@ Do not put a key in `.env`, command arguments, or the container environment.
 - The gateway refuses private, loopback and link-local destinations (a model
   server on this host, for example) unless `GATEWAY_ALLOW_PRIVATE_DESTINATIONS`
   in `~/.onecli/.env` lists them.
-- Moving an API key to another exact host keeps its stored value, so a blank
-  answer at the key prompt completes the move after confirmation.
+- Moving an API key to another exact host needs the key again: OneCLI does not
+  send a stored value to a new host. The key keeps its id and its grants.
 - Existing OneCLI credential names and formats remain compatible.
 - Unattended ChatGPT token refresh is not yet verified on the pinned gateway;
   see [ChatGPT OAuth refresh](references/chatgpt-oauth-refresh.md) for the
