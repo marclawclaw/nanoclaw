@@ -234,7 +234,7 @@ serve the metadata, the spawn stops like a failed configuration fetch. If the
 vault holds several ChatGPT logins, or one without a recorded id, the stub
 keeps the fixed id and the provider logs a warning. To fix that, delete the
 extra or stale login (`pnpm exec tsx .claude/skills/add-onecli/scripts/onecli.ts vaults services list`,
-then `pnpm exec tsx .claude/skills/add-onecli/scripts/onecli.ts vaults services delete <id>`) and sign in again with
+then `pnpm exec tsx .claude/skills/add-onecli/scripts/onecli.ts vaults services delete <id> --yes`) and sign in again with
 `pnpm exec tsx setup/index.ts --step provider-auth codex`. If that step says
 the account is already connected, another OpenAI secret (such as an API key) is
 still stored; delete it too. The new login has a new secret ID: grant it to
