@@ -1,4 +1,4 @@
-/** OneCLI 1.42 writes this fixed id into its ChatGPT login stand-in (account and user id). */
+/** OneCLI writes this fixed id into its ChatGPT login stand-in: as the user id, and before 3.5.1 as the account id. */
 const STUB_ID = 'onecli-managed';
 const AUTH_CLAIMS = 'https://api.openai.com/auth';
 const ACCOUNT_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -59,16 +59,17 @@ export function withAccountId(content: string, accountId: string): string {
 }
 
 /**
- * The stand-in claims a free plan for every login, and clients hide
- * plan-gated tools such as image generation from a free plan. The real plan
- * is not known here, so drop the made-up claim; the backend still checks the
- * plan against the real token the gateway injects.
+ * Before 3.5.1 the stand-in claims a free plan for every login, and clients
+ * hide plan-gated tools such as image generation from a free plan. The real
+ * plan is not known there, so drop the made-up claim; the backend still checks
+ * the plan against the real token the gateway injects. A stand-in that names
+ * the real account carries its real plan: keep that.
  */
 export function withoutPlanClaim(content: string): string {
   const auth = parse(content);
   if (auth?.auth_mode !== 'chatgpt' || !auth.tokens) return content;
   const dropped = editAuthClaims(auth.tokens, (claims) => {
-    if (claims.chatgpt_user_id !== STUB_ID || !('chatgpt_plan_type' in claims)) return false;
+    if (claims.chatgpt_account_id !== STUB_ID || !('chatgpt_plan_type' in claims)) return false;
     delete claims.chatgpt_plan_type;
     return true;
   });
