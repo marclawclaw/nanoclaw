@@ -559,6 +559,29 @@ describe('isSessionInvalid', () => {
     });
     expect(provider.isSessionInvalid(thrown)).toBe(true);
   });
+
+  // Response body of `GET /session/:id/message` on opencode 1.19.6 (HTTP 404)
+  // after its storage was deleted under a stored continuation.
+  it('a resumed session missing from server storage is stale before anything is prompted', async () => {
+    const server = fakeServer((sid) => server.reply(sid, 'fresh'));
+    const readHistory = server.client.session.messages;
+    server.client.session.messages = async (params) =>
+      params.path.id === 'ses_gone'
+        ? { error: { name: 'NotFoundError', data: { message: 'Session not found: ses_gone' } } }
+        : readHistory(params);
+    const prompt = mock(server.client.session.prompt);
+    server.client.session.prompt = prompt;
+    installDeps([server]);
+    const provider = newProvider();
+
+    const thrown = await runOneTurn(provider, 'ses_gone').catch((err: unknown) => err);
+    expect(thrown).toBeInstanceOf(Error);
+    expect(provider.isSessionInvalid(thrown)).toBe(true);
+    expect(prompt).not.toHaveBeenCalled();
+
+    // The poll loop then drops the continuation, so the next turn starts fresh.
+    expect(resultText(await runOneTurn(provider))).toEqual(['fresh']);
+  });
 });
 
 describe('abort and watchdog', () => {
