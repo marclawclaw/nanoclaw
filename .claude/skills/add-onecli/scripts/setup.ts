@@ -46,8 +46,8 @@ export const VAULT_NAME = 'NanoClaw';
 function childEnv(): NodeJS.ProcessEnv {
   const parts = [LOCAL_BIN];
   if (process.env.PATH) parts.push(process.env.PATH);
-  // The CLI stays at its pin: it never updates itself during setup.
-  return { ...process.env, PATH: parts.join(path.delimiter), ONECLI_UPDATE: 'off' };
+  // The CLI stays at its pin, and adds no skill of its own to the operator's coding agents.
+  return { ...process.env, PATH: parts.join(path.delimiter), ONECLI_UPDATE: 'off', ONECLI_SKILL: 'off' };
 }
 
 export function majorOf(version: string | undefined | null): number | null {
