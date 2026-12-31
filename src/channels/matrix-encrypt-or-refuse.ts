@@ -39,11 +39,10 @@
  * Typing notifications, reactions and redactions are not wrapped: the spec
  * sends them unencrypted in encrypted rooms too.
  *
- * Not covered: attachments. The adapter uploads them as plaintext media before
- * it sends the (encrypted) event that links them; encrypting uploads is a
- * separate change.
+ * Files are encrypted before they are uploaded (matrix-encrypted-uploads.ts).
  */
 import { log } from '../log.js';
+import { carriesFiles, encryptedUploads } from './matrix-encrypted-uploads.js';
 
 const ENCRYPTION_EVENT = 'm.room.encryption';
 
@@ -178,7 +177,8 @@ export function wrapWithEncryptOrRefuse<T extends EncryptOrRefuseAdapter>(adapte
     log.info('Matrix: set up room encryption on demand', { roomID });
   }
 
-  async function check(threadId: string): Promise<void> {
+  /** Resolves to whether the room is encrypted; throws to refuse the send. */
+  async function check(threadId: string): Promise<boolean> {
     let roomID: string;
     try {
       ({ roomID } = adapter.decodeThreadId(threadId));
@@ -186,14 +186,14 @@ export function wrapWithEncryptOrRefuse<T extends EncryptOrRefuseAdapter>(adapte
     } catch (err) {
       // The adapter's own send rejects the same thread ID; let it say so.
       log.debug('Matrix: encrypt-or-refuse skipped an undecodable thread ID', { threadId, err });
-      return;
+      return false;
     }
     // Only room IDs can be sent to; anything else fails in the adapter.
-    if (!roomID.startsWith('!')) return;
+    if (!roomID.startsWith('!')) return false;
     const client = getClient();
-    if (!client) return; // the adapter's send fails with "not initialized"
+    if (!client) return false; // the adapter's send fails with "not initialized"
 
-    if (!(await isEncrypted(client, roomID))) return;
+    if (!(await isEncrypted(client, roomID))) return false;
 
     const crypto = client.getCrypto();
     if (!crypto) refuse(roomID, 'end-to-end encryption is off for this bot (set MATRIX_RECOVERY_KEY)');
@@ -210,15 +210,20 @@ export function wrapWithEncryptOrRefuse<T extends EncryptOrRefuseAdapter>(adapte
     if (others.length === 0 && room.getJoinedMemberCount() > 1) {
       refuse(roomID, `the room key would reach no other member (joined: ${room.getJoinedMemberCount()})`);
     }
+    return true;
   }
 
   const sends: EncryptOrRefuseAdapter = adapter;
   const origPostMessage = sends.postMessage.bind(adapter);
+  const withEncryptedUploads = encryptedUploads(adapter);
   const origEditMessage = sends.editMessage.bind(adapter);
 
   sends.postMessage = async (threadId, ...rest) => {
-    await check(threadId);
-    return origPostMessage(threadId, ...rest);
+    if (!(await check(threadId)) || !carriesFiles(rest[0])) return origPostMessage(threadId, ...rest);
+    if (!withEncryptedUploads) {
+      refuse(adapter.decodeThreadId(threadId).roomID, 'cannot encrypt its files (Matrix adapter changed?)');
+    }
+    return withEncryptedUploads(() => origPostMessage(threadId, ...rest));
   };
   sends.editMessage = async (threadId, ...rest) => {
     await check(threadId);

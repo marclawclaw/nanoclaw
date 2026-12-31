@@ -22,10 +22,10 @@ And the crypto store snapshot module and its tests:
 rm -f src/channels/matrix-idb-persist.ts src/channels/matrix-idb-persist.test.ts src/channels/matrix-crypto-lifecycle.test.ts
 ```
 
-And the encrypt-or-refuse guard and its test:
+And the encrypt-or-refuse guard, the file encryption and their tests:
 
 ```bash
-rm -f src/channels/matrix-encrypt-or-refuse.ts src/channels/matrix-encrypt-or-refuse.test.ts
+rm -f src/channels/matrix-encrypt-or-refuse.ts src/channels/matrix-encrypt-or-refuse.test.ts src/channels/matrix-encrypted-uploads.ts src/channels/matrix-encrypted-uploads.test.ts
 ```
 
 ## 2. Remove credentials

@@ -28,6 +28,8 @@ src/channels/matrix-idb-persist.test.ts
 src/channels/matrix-crypto-lifecycle.test.ts
 src/channels/matrix-encrypt-or-refuse.ts
 src/channels/matrix-encrypt-or-refuse.test.ts
+src/channels/matrix-encrypted-uploads.ts
+src/channels/matrix-encrypted-uploads.test.ts
 ```
 
 `matrix-idb-persist.ts` keeps the bot's end-to-end encryption keys across
@@ -90,7 +92,7 @@ pnpm run build
 node --input-type=module -e 'await import("@beeper/chat-adapter-matrix")'
 ```
 ```nc:run effect:test
-pnpm exec vitest run src/channels/matrix-registration.test.ts src/channels/matrix-idb-persist.test.ts src/channels/matrix-crypto-lifecycle.test.ts src/channels/matrix-encrypt-or-refuse.test.ts
+pnpm exec vitest run src/channels/matrix-registration.test.ts src/channels/matrix-idb-persist.test.ts src/channels/matrix-crypto-lifecycle.test.ts src/channels/matrix-encrypt-or-refuse.test.ts src/channels/matrix-encrypted-uploads.test.ts
 ```
 
 `matrix-registration.test.ts` imports the real channel barrel and asserts the
@@ -211,8 +213,8 @@ the bot can't encrypt for the room's other members (no `MATRIX_RECOVERY_KEY`, th
 room not synced yet, the room key would reach no one else), the send fails and
 delivery retries it. A message that keeps failing is dropped, never sent in
 plaintext. `logs/nanoclaw.error.log` says why: `refusing to send into encrypted room`.
-Files the agent sends are the exception: the adapter uploads them to the
-homeserver unencrypted, and only the message that links them is encrypted.
+Files the agent sends there are encrypted before they are uploaded, so the
+homeserver never sees their contents, names or types.
 
 ## Next Steps
 
