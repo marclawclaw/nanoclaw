@@ -23,6 +23,8 @@ Fetch the `channels` branch and copy the Matrix adapter into `src/channels/`
 ```nc:copy from-branch:channels
 src/channels/matrix.ts
 src/channels/matrix-registration.test.ts
+src/channels/matrix-room-kind.ts
+src/channels/matrix-room-kind.test.ts
 ```
 
 ### 2. Register the adapter
@@ -78,7 +80,7 @@ pnpm run build
 node --input-type=module -e 'await import("@beeper/chat-adapter-matrix")'
 ```
 ```nc:run effect:test
-pnpm exec vitest run src/channels/matrix-registration.test.ts
+pnpm exec vitest run src/channels/matrix-registration.test.ts src/channels/matrix-room-kind.test.ts
 ```
 
 `matrix-registration.test.ts` imports the real channel barrel and asserts the
@@ -207,5 +209,7 @@ Otherwise, run `/manage-channels` to wire this channel to an agent group.
 **The bot never joins your room.** Auto-join is on by default (`MATRIX_INVITE_AUTOJOIN=true`), but an allowlist (`MATRIX_INVITE_AUTOJOIN_ALLOWLIST`) that doesn't include your user ID makes it ignore your invites. Invite the bot from your own account and watch the service log for the join.
 
 **Messages to yourself never arrive.** Matrix cannot DM your own account — the bot must be its own account, separate from yours. If you configured the adapter with your personal credentials, register a dedicated bot account and redo the credential steps.
+
+**The bot treats a two-person room as a DM, or the other way round.** A room is a group when it is registered as one, has more than two members, or has a name. To make it a group, name the room in Element, or run `ncl messaging-groups update --id <id> --is-group 1` and restart the service. To make it a DM, remove its name, and set `--is-group 0` if it is registered as a group.
 
 **Registered but silent.** Run `pnpm exec vitest run src/channels/matrix-registration.test.ts` — red means the barrel import or the `@beeper/chat-adapter-matrix` install drifted, so re-run the Apply steps. If green, restart the service (see Next Steps) and check `logs/nanoclaw.error.log` for login errors.

@@ -20,6 +20,7 @@ import { readEnvFile } from '../env.js';
 import type { ChannelDefaults } from './adapter.js';
 import { createChatSdkBridge } from './chat-sdk-bridge.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import { classifyRoom, RegisteredGroupRooms, type ClassifiableClient, type RoomKind } from './matrix-room-kind.js';
 
 /**
  * Assumes a dedicated bot account on a homeserver (the common install).
@@ -62,13 +63,28 @@ const ENV_KEYS = [
  *
  * Both resolutions are cached for the process lifetime.
  */
-function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): typeof adapter {
+export function wrapWithDmResolution(
+  adapter: ReturnType<typeof createMatrixAdapter>,
+  groupRooms: RegisteredGroupRooms,
+): typeof adapter {
   const origPostMessage = adapter.postMessage.bind(adapter);
   const origStartTyping = adapter.startTyping.bind(adapter);
   const origChannelIdFromThreadId = adapter.channelIdFromThreadId.bind(adapter);
 
   // roomId → user handle, used to rewrite inbound channel IDs.
   const roomToUserCache = new Map<string, string>();
+
+  function roomKind(threadId: string): RoomKind {
+    const { roomID } = adapter.decodeThreadId(threadId);
+    const { client, userID } = adapter as unknown as { client?: ClassifiableClient | null; userID?: string };
+    return classifyRoom({
+      roomID,
+      client,
+      botUserID: userID,
+      isRegisteredGroup: groupRooms.has(origChannelIdFromThreadId(threadId)),
+      knownDmUser: roomToUserCache.get(roomID),
+    });
+  }
 
   function isUserHandle(threadId: string): boolean {
     try {
@@ -103,21 +119,11 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
       const { roomID } = adapter.decodeThreadId(threadId);
       if (!roomID.startsWith('!')) return origChannelIdFromThreadId(threadId);
 
-      const cached = roomToUserCache.get(roomID);
-      if (cached) return `matrix:${cached}`;
+      const room = roomKind(threadId);
+      if (room.kind !== 'dm' || !room.user) return origChannelIdFromThreadId(threadId);
 
-      // Not cached — check if this is a DM by membership count
-      const client = (adapter as any).client;
-      const room = client?.getRoom(roomID);
-      if (!room) return origChannelIdFromThreadId(threadId);
-      if (room.getJoinedMemberCount() > 2) return origChannelIdFromThreadId(threadId);
-
-      const botId = (adapter as any).userID;
-      const otherMember = room.getJoinedMembers().find((m: { userId: string }) => m.userId !== botId);
-      if (!otherMember) return origChannelIdFromThreadId(threadId);
-
-      roomToUserCache.set(roomID, otherMember.userId);
-      return `matrix:${otherMember.userId}`;
+      roomToUserCache.set(roomID, room.user);
+      return `matrix:${room.user}`;
     } catch {
       return origChannelIdFromThreadId(threadId);
     }
@@ -125,17 +131,10 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
 
   // The Chat SDK calls adapter.isDM(threadId) synchronously to decide whether
   // to dispatch to onDirectMessage handlers. The Matrix adapter doesn't expose
-  // this method — it only has an async isDirectRoom(). We add a synchronous
-  // isDM that checks room membership count: 2 members = DM.
+  // this method — it only has an async isDirectRoom().
   (adapter as any).isDM = (threadId: string): boolean => {
     try {
-      const { roomID } = adapter.decodeThreadId(threadId);
-      const client = (adapter as any).client;
-      if (!client) return false;
-      const room = client.getRoom(roomID);
-      if (!room) return false;
-      const members = room.getJoinedMemberCount();
-      return members <= 2;
+      return roomKind(threadId).kind === 'dm';
     } catch {
       return false;
     }
@@ -172,7 +171,8 @@ registerChannelAdapter('matrix', {
       process.env.MATRIX_INVITE_AUTOJOIN = 'true';
     }
 
-    const matrixAdapter = wrapWithDmResolution(createMatrixAdapter());
+    const groupRooms = new RegisteredGroupRooms();
+    const matrixAdapter = wrapWithDmResolution(createMatrixAdapter(), groupRooms);
     const bridge = createChatSdkBridge({
       adapter: matrixAdapter,
       concurrency: 'concurrent',
@@ -187,16 +187,20 @@ registerChannelAdapter('matrix', {
     const origSetup = bridge.setup.bind(bridge);
     bridge.setup = async (hostConfig) => {
       const origOnInbound = hostConfig.onInbound.bind(hostConfig);
+      await groupRooms.refresh();
       await origSetup({
         ...hostConfig,
-        onInbound: (platformId, threadId, message) => {
+        onInbound: async (platformId, threadId, message) => {
           if (message.content && typeof message.content === 'object') {
             const content = message.content as Record<string, unknown>;
             if (typeof content.senderId === 'string' && !content.senderId.startsWith('matrix:')) {
               content.senderId = `matrix:${content.senderId}`;
             }
           }
-          return origOnInbound(platformId, threadId, message);
+          await origOnInbound(platformId, threadId, message);
+          // The host may have just registered this room. It must stay a group
+          // even if members leave until only one is left.
+          if (message.isGroup) await groupRooms.refresh();
         },
       });
 
