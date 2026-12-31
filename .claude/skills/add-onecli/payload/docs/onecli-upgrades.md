@@ -222,9 +222,11 @@ An unexpected file type, owner, permissions, or content stops the spawn instead
 of replacing existing data. A gateway fetch or staging failure also stops the
 spawn; the provider never falls back to a cached credential configuration.
 
-OneCLI 1.42.0's ChatGPT login stub carries the fixed account id
-`onecli-managed`. Codex 0.156.0 and later look that id up in the login's
-workspace list before any model request, so the provider replaces it with the
+From 3.5.1 on, OneCLI's ChatGPT login stub names the login's real workspace id
+and plan, and leaves them out when it cannot tell, so NanoClaw uses it as it is.
+Before 3.5.1 it carries the fixed account id `onecli-managed`. Codex 0.156.0 and
+later look that id up in the login's workspace list before any model request, so
+on an older 3.x the provider replaces it with the
 workspace id OneCLI recorded when the login was saved (secret metadata, read
 from `/v1/secrets`). Tokens in the stub stay placeholders. The workspace id is
 an identifier, not a credential, and the agent can read it. If OneCLI cannot
@@ -239,7 +241,7 @@ still stored; delete it too. The new login has a new secret ID: grant it to
 each group that had the old one, as described under Provider credentials in the
 add-onecli skill.
 
-The same stub claims a free ChatGPT plan for every login, and Codex hides its
+That older stub also claims a free ChatGPT plan for every login, and Codex hides its
 built-in image generation tool from free plans. The provider removes that
 made-up plan claim, so Codex treats the plan as unknown. The backend still
 decides what the account may use, from the real token the gateway injects.
