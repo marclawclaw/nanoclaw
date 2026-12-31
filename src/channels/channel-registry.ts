@@ -14,10 +14,11 @@ export const INSTANCE_KEY_RE = /^[A-Za-z0-9._-]+$/;
 const SETUP_RETRY_DELAYS_MS = [2000, 5000, 10000];
 
 /** Duck-type check — adapters that throw an Error with `name === 'NetworkError'`
- * (Chat SDK's `@chat-adapter/shared.NetworkError` and similar) get a retry on
- * setup. Avoids depending on `@chat-adapter/shared` at trunk level. */
+ * (Chat SDK's `@chat-adapter/shared.NetworkError` and similar) or
+ * `'ConnectionError'` (matrix-js-sdk, when a request gets no response) get a
+ * retry on setup. Avoids depending on either package at trunk level. */
 function isNetworkError(err: unknown): err is Error {
-  return err instanceof Error && err.name === 'NetworkError';
+  return err instanceof Error && (err.name === 'NetworkError' || err.name === 'ConnectionError');
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
