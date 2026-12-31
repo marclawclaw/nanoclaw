@@ -187,10 +187,9 @@ describe('createOwnerKey', () => {
     return { calls, fetchImpl: fetchImpl as unknown as typeof fetch };
   };
 
-  it('signs up, confirms the password, makes a manage+approve key and signs out', async () => {
+  it('signs up, makes a manage+approve key and signs out', async () => {
     const { calls, fetchImpl } = routes({
       '/auth/sign-up/email': signedUp,
-      '/v2/session/confirmation': () => new Response(null, { status: 204 }),
       '/v2/keys': () => new Response(JSON.stringify({ key: 'oc_key_fixture' }), { status: 201 }),
       '/auth/sign-out': () => new Response('{}'),
     });
@@ -202,18 +201,13 @@ describe('createOwnerKey', () => {
       fetchImpl,
     );
     expect(key).toBe('oc_key_fixture');
-    expect(calls.map((call) => call.path)).toEqual([
-      '/auth/sign-up/email',
-      '/v2/session/confirmation',
-      '/v2/keys',
-      '/auth/sign-out',
-    ]);
+    expect(calls.map((call) => call.path)).toEqual(['/auth/sign-up/email', '/v2/keys', '/auth/sign-out']);
     const cookie = 'better-auth.session_token=fixture-session; better-auth.session_data=fixture-data';
     for (const call of calls.slice(1)) {
       expect(call.init.headers).toMatchObject({ Cookie: cookie, Origin: 'http://127.0.0.1:10254' });
     }
     expect(calls[0].init.headers).not.toHaveProperty('Cookie');
-    expect(JSON.parse(calls[2].init.body as string)).toEqual({
+    expect(JSON.parse(calls[1].init.body as string)).toEqual({
       name: 'NanoClaw (host)',
       permissions: ['manage', 'approve'],
       expiresInDays: null,
@@ -240,35 +234,28 @@ describe('createOwnerKey', () => {
   it('signs in with a saved login instead of signing up', async () => {
     const { calls, fetchImpl } = routes({
       '/auth/sign-in/email': signedUp,
-      '/v2/session/confirmation': () => new Response(null, { status: 204 }),
       '/v2/keys': () => new Response(JSON.stringify({ key: 'oc_key_fixture' }), { status: 201 }),
       '/auth/sign-out': () => new Response('{}'),
     });
     await expect(createOwnerKey('http://api.test', 'http://dash.test', login, 'k', fetchImpl, true)).resolves.toBe(
       'oc_key_fixture',
     );
-    expect(calls.map((call) => call.path)).toEqual([
-      '/auth/sign-in/email',
-      '/v2/session/confirmation',
-      '/v2/keys',
-      '/auth/sign-out',
-    ]);
+    expect(calls.map((call) => call.path)).toEqual(['/auth/sign-in/email', '/v2/keys', '/auth/sign-out']);
     expect(JSON.parse(calls[0].init.body as string)).toEqual({ email: login.email, password: login.password });
   });
 
-  it('signs in again when the first confirmation is refused, as on an install upgraded from 1.x', async () => {
+  it('signs in again when the first request is refused, as on an install upgraded from 1.x', async () => {
     // The first signed-in request hands the 1.x data to the new person and answers 401.
     const fresh = () =>
       new Response('{}', { headers: [['set-cookie', 'better-auth.session_token=adopted; Path=/; HttpOnly']] });
-    let confirmations = 0;
+    let creates = 0;
     const { calls, fetchImpl } = routes({
       '/auth/sign-up/email': signedUp,
       '/auth/sign-in/email': fresh,
-      '/v2/session/confirmation': () =>
-        ++confirmations === 1
+      '/v2/keys': () =>
+        ++creates === 1
           ? new Response(JSON.stringify({ error: { code: 'unauthenticated' } }), { status: 401 })
-          : new Response(null, { status: 204 }),
-      '/v2/keys': () => new Response(JSON.stringify({ key: 'oc_key_fixture' }), { status: 201 }),
+          : new Response(JSON.stringify({ key: 'oc_key_fixture' }), { status: 201 }),
       '/auth/sign-out': () => new Response('{}'),
     });
     await expect(createOwnerKey('http://api.test', 'http://dash.test', login, 'k', fetchImpl)).resolves.toBe(
@@ -276,10 +263,9 @@ describe('createOwnerKey', () => {
     );
     expect(calls.map((call) => call.path)).toEqual([
       '/auth/sign-up/email',
-      '/v2/session/confirmation',
+      '/v2/keys',
       '/auth/sign-out',
       '/auth/sign-in/email',
-      '/v2/session/confirmation',
       '/v2/keys',
       '/auth/sign-out',
     ]);
@@ -289,18 +275,17 @@ describe('createOwnerKey', () => {
     }
   });
 
-  it('stops after one more sign-in when the confirmation is still refused', async () => {
+  it('stops after one more sign-in when the request is still refused', async () => {
     const { calls, fetchImpl } = routes({
       '/auth/sign-up/email': signedUp,
       '/auth/sign-in/email': signedUp,
-      '/v2/session/confirmation': () =>
-        new Response(JSON.stringify({ error: { code: 'unauthenticated' } }), { status: 401 }),
+      '/v2/keys': () => new Response(JSON.stringify({ error: { code: 'unauthenticated' } }), { status: 401 }),
       '/auth/sign-out': () => new Response('{}'),
     });
     await expect(createOwnerKey('http://api.test', 'http://dash.test', login, 'k', fetchImpl)).rejects.toThrow(
-      'OneCLI password confirmation failed: unauthenticated',
+      'OneCLI key creation failed: unauthenticated',
     );
-    expect(calls.filter((call) => call.path === '/v2/session/confirmation')).toHaveLength(2);
+    expect(calls.filter((call) => call.path === '/v2/keys')).toHaveLength(2);
     expect(calls.at(-1)?.path).toBe('/auth/sign-out');
   });
 
@@ -308,7 +293,6 @@ describe('createOwnerKey', () => {
     const { calls, fetchImpl } = routes({
       '/auth/sign-in/email': () => new Response(JSON.stringify({ code: 'INVALID_EMAIL_OR_PASSWORD' }), { status: 401 }),
       '/auth/sign-up/email': signedUp,
-      '/v2/session/confirmation': () => new Response(null, { status: 204 }),
       '/v2/keys': () => new Response(JSON.stringify({ key: 'oc_key_fixture' }), { status: 201 }),
       '/auth/sign-out': () => new Response('{}'),
     });
@@ -333,7 +317,6 @@ describe('createOwnerKey', () => {
     let creates = 0;
     const { calls, fetchImpl } = routes({
       '/auth/sign-in/email': signedUp,
-      '/v2/session/confirmation': () => new Response(null, { status: 204 }),
       '/v2/keys': (init) =>
         init?.method === 'POST'
           ? ++creates === 1
@@ -356,7 +339,6 @@ describe('createOwnerKey', () => {
     );
     expect(calls.map((call) => `${call.init.method ?? 'GET'} ${call.path}`)).toEqual([
       'POST /auth/sign-in/email',
-      'POST /v2/session/confirmation',
       'POST /v2/keys',
       'GET /v2/keys',
       'DELETE /v2/keys/key_lost',
@@ -368,7 +350,6 @@ describe('createOwnerKey', () => {
   it('signs out even when making the key fails', async () => {
     const { calls, fetchImpl } = routes({
       '/auth/sign-up/email': signedUp,
-      '/v2/session/confirmation': () => new Response(null, { status: 204 }),
       '/v2/keys': () => new Response(JSON.stringify({ error: { code: 'RATE_LIMITED' } }), { status: 429 }),
       '/auth/sign-out': () => {
         throw new TypeError('fetch failed');
@@ -387,7 +368,6 @@ describe('createOwnerKey', () => {
     );
     const noKey = routes({
       '/auth/sign-up/email': signedUp,
-      '/v2/session/confirmation': () => new Response(null, { status: 204 }),
       '/v2/keys': () => new Response(JSON.stringify({ key: 'sk-not-a-onecli-key' }), { status: 201 }),
       '/auth/sign-out': () => new Response('{}'),
     });
