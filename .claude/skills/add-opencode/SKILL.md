@@ -323,6 +323,9 @@ Put comments on separate lines. These settings affect only OpenCode containers.
 - `OPENCODE_MODEL_OUTPUT_LIMIT`: positive output limit, requiring a context limit.
 - `OPENCODE_MODEL_INPUT_MODALITIES`: optional comma-separated main-model input
   types from `text,audio,image,video,pdf`.
+- `OPENCODE_SERVER_START_TIMEOUT_MS`: how long the OpenCode server may take to
+  start, in milliseconds (default 45000). To go near or above 60000, raise
+  `NANOCLAW_CLAIM_STUCK_MS` above it too, or the host kills the container first.
 
 Custom model limits and modalities apply only to the main model. NanoClaw supplies
 MCP configuration and container policy. See [ARCHITECTURE.md](ARCHITECTURE.md) for
