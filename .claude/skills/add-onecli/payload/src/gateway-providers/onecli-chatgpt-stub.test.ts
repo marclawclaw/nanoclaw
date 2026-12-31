@@ -5,7 +5,7 @@ import { storedAccountId, stubNeedsAccountId, withAccountId, withoutPlanClaim } 
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
 const claims = (token: string) => JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
 
-// Shape of OneCLI 1.42's buildCodexOAuthStub output.
+// Shape of buildCodexOAuthStub's output before OneCLI 3.5.1.
 const stub = (accountId = 'onecli-managed') =>
   JSON.stringify(
     {
@@ -69,7 +69,7 @@ describe('OneCLI ChatGPT login stand-in', () => {
   });
 
   it("drops the stand-in's made-up plan claim and keeps everything else", () => {
-    const out = JSON.parse(withoutPlanClaim(withAccountId(stub(), 'ws-1')));
+    const out = JSON.parse(withAccountId(withoutPlanClaim(stub()), 'ws-1'));
     expect(claims(out.tokens.id_token)).toEqual({
       sub: 'onecli-managed',
       'https://api.openai.com/auth': { chatgpt_user_id: 'onecli-managed', chatgpt_account_id: 'ws-1' },
@@ -88,6 +88,8 @@ describe('OneCLI ChatGPT login stand-in', () => {
     const unreadable = JSON.parse(stub());
     unreadable.tokens.id_token = 'a.!!!.c';
     for (const content of [
+      // OneCLI 3.5.1 names the real account and plan, beside its fixed user id.
+      stub('ws-1'),
       JSON.stringify(real),
       JSON.stringify(unreadable),
       JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: 'onecli-managed' }),
