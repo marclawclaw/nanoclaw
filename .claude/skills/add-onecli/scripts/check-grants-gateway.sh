@@ -31,7 +31,8 @@ case "$V" in
   0.* | 1.* | 2.*) no "OneCLI at $U is $V, older than 3.0" ;;
   *) no "OneCLI at $U reports version '${V:-unreadable}', so it cannot be checked" ;;
 esac
-CV=$(PATH="$HOME/.local/bin:$PATH" onecli version 2>/dev/null | jq -r '.version // empty' 2>/dev/null) || CV=
+# No self-update, and no OneCLI skill added to the user's coding agents: this only reads.
+CV=$(PATH="$HOME/.local/bin:$PATH" ONECLI_UPDATE=off ONECLI_SKILL=off onecli version 2>/dev/null | jq -r '.version // empty' 2>/dev/null) || CV=
 case "$CV" in
   [3-9].*) ;;
   *) no "the onecli CLI is ${CV:-not installed}" cli ;;

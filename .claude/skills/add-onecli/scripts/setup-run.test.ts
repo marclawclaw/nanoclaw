@@ -49,7 +49,11 @@ let project: string;
 beforeAll(async () => {
   const bin = path.join(home, '.local', 'bin');
   fs.mkdirSync(bin, { recursive: true });
-  fs.writeFileSync(path.join(bin, 'onecli'), `#!/bin/sh\necho '{"version":"3.25.0"}'\n`, { mode: 0o755 });
+  fs.writeFileSync(
+    path.join(bin, 'onecli'),
+    `#!/bin/sh\necho "$* skill=$ONECLI_SKILL update=$ONECLI_UPDATE" >> "${home}/calls.log"\necho '{"version":"3.25.0"}'\n`,
+    { mode: 0o755 },
+  );
   server = http.createServer((req, res) => {
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify(req.url === '/v1/health' ? { status: 'ok', version: '3.5.1' } : {}));
@@ -90,4 +94,6 @@ it('a run that stops while giving groups their 1.x keys back does it on the next
   expect(readSessionRecord(data).groups.g1.grants).toEqual(['svc-t']);
   expect(env()).toContain('ONECLI_VAULT_ID=vault-moved');
   expect(env()).toContain(`ONECLI_URL=${url}`);
+  // The CLI would otherwise update itself, and add its skill to the operator's coding agents.
+  expect(fs.readFileSync(path.join(home, 'calls.log'), 'utf8')).toBe('version skill=off update=off\n');
 });
