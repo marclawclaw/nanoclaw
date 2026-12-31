@@ -28,7 +28,12 @@ import {
   type RawOption,
 } from '../../channels/ask-question.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
-import { createPendingApproval, deletePendingApproval, getSession } from '../../db/sessions.js';
+import {
+  bindPendingApprovalMessage,
+  createPendingApproval,
+  deletePendingApproval,
+  getSession,
+} from '../../db/sessions.js';
 import { getDeliveryAdapter } from '../../delivery.js';
 import { requestWake } from '../../request-wake.js';
 import { log } from '../../log.js';
@@ -286,8 +291,9 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
 
   const adapter = getDeliveryAdapter();
   if (adapter) {
+    let messageId: string | undefined;
     try {
-      await adapter.deliver(
+      messageId = await adapter.deliver(
         target.messagingGroup.channel_type,
         target.messagingGroup.platform_id,
         approvalCardThread(session, target.messagingGroup),
@@ -315,6 +321,8 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
       await notifyAgent(session, `${action} failed: ${reason}`);
       return;
     }
+    // Lets a reaction on the card find this approval.
+    if (messageId) await bindPendingApprovalMessage(approvalId, messageId);
   }
 
   log.info('Approval requested', { action, approvalId, agentName, approver: target.userId });

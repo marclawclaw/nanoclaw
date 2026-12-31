@@ -391,3 +391,25 @@ export async function bindPendingApprovalMessage(approvalId: string, messageId: 
     approvalId,
   );
 }
+
+/**
+ * The approval whose card is this platform message. Message ids are only unique
+ * within a chat on some platforms, so the chat must match too; `platformIds`
+ * lists every address the caller knows it by.
+ */
+export async function getPendingApprovalByCardMessage(
+  channelType: string,
+  instance: string,
+  messageId: string,
+  platformIds: string[],
+): Promise<PendingApproval | undefined> {
+  return getDb().get<PendingApproval>(
+    `SELECT * FROM pending_approvals
+      WHERE channel_type = ? AND COALESCE(instance, channel_type) = ? AND platform_message_id = ?
+        AND platform_id IN (${platformIds.map(() => '?').join(', ')})`,
+    channelType,
+    instance,
+    messageId,
+    ...platformIds,
+  );
+}
