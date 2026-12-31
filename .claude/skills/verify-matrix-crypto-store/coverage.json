@@ -1,0 +1,13 @@
+{
+  "syncCommit": "02e46531e1c399e81514216c36d356329fa47ed1",
+  "files": {
+    "src/channels/matrix-idb-persist.ts": "47bd03d5fce5895a54e29824712d0f829eb00a54",
+    "src/channels/matrix.ts": "532229165f1ff96489e80a82fc16b86fe7217cdc"
+  },
+  "packages": {
+    "@beeper/chat-adapter-matrix": "0.2.0",
+    "matrix-js-sdk": "41.9.0",
+    "@matrix-org/matrix-sdk-crypto-wasm": "18.9.2",
+    "fake-indexeddb": "6.2.8"
+  }
+}
