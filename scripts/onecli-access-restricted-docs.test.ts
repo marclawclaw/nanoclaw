@@ -55,4 +55,10 @@ describe.each(AGENT_DOCS)('%s', (file) => {
     expect(notInSession).not.toBe('');
     expect(notInSession).toMatch(/\ba\s+person\s+adds\b/);
   });
+
+  it('names the link field of the pinned gateway', () => {
+    // OneCLI 3.5 put every link in `url`; older names only as the older ones.
+    expect(notInSession).toContain('`url`');
+    expect(doc).not.toMatch(/response's\s+`(?:connect|secret|manage)_url`/);
+  });
 });

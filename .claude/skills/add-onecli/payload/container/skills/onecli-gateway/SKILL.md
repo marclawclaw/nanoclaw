@@ -40,13 +40,14 @@ curl -s "https://api.stripe.com/v1/charges?limit=5"
 
 Standard HTTP clients (curl, fetch, requests, axios, Go net/http, git) all
 honor the `HTTPS_PROXY` environment variable automatically. You do not need
-to set any auth headers.
+to set any auth headers. `git` over HTTPS and `gh` work as they are, with no
+login: a token they show is a placeholder.
 
 ## Credential Stubs for MCP Servers
 
-Some MCP servers need local credential files to start. Stubs for connected
-apps are pre-written automatically. Files containing `"onecli-managed"`
-values are managed by OneCLI — do NOT modify or delete them.
+Some MCP servers need local credential files to start. Nothing writes them
+for a newly connected app. Files containing `"onecli-managed"` values are
+managed by OneCLI — do NOT modify or delete them.
 
 If an MCP server won't start due to missing credentials, create stubs
 **before** starting it. Use `"onecli-managed"` as the placeholder for all
@@ -56,12 +57,13 @@ https://www.onecli.sh/docs/guides/credential-stubs/general-app
 ## When a Request Fails
 
 Check the `error` code in the response before the status. The gateway keeps
-the service's status, which can be 400, 401 or 403.
+the service's status, which can be 400, 401 or 403. The response's `url` is
+the page where a person fixes it (before OneCLI 3.5 it is named `connect_url`,
+`secret_url` or `manage_url`).
 
 **`no_service`: nothing in this vault matches this request.** Usually none
-is stored yet. Show the user the link from the
-response: `connect_url` for an app, `secret_url` for an API key (the response
-says how to finish the link). If the user says a key is already saved, its
+is stored yet. Show the user the response's `url`: it opens the page to
+connect the app or save the key. If the user says a key is already saved, its
 host or path pattern may not cover this URL: ask them to check it in the
 OneCLI dashboard instead of saving another.
 
@@ -72,18 +74,18 @@ If the response has no link, tell the user to open the OneCLI dashboard and
 connect the service there.
 
 **`not_in_session`: the vault has this service, but this agent group's
-session was not given it.** Show the user the response's `manage_url`: a
+session was not given it.** Show the user the response's `url`: a
 person adds the service to this session there. Saving a key or connecting an
 app through a link does not give it to you. Until then, every retry gets the
 same error.
 
 **`permission_not_set` or `permission_never`: your session has the service,
 but the vault gives agents nothing from it.** Show the user the response's
-`manage_url`: only a person changes what agents may do with it.
+`url`: only a person changes what agents may do with it.
 
 **`service_needs_reconnect` or `credential_unavailable`: the stored sign-in
-or key stopped working.** Show the user `connect_url` or `manage_url` to
-reconnect it.
+or key stopped working.** Show the user the response's `url` to reconnect
+it or enter it again.
 
 **`manual_approval_denied`: a person declined the call, or it waited too
 long.** Do not send it again on your own: tell the user.

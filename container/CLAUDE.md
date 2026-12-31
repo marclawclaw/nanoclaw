@@ -41,8 +41,8 @@ client-side login that stores a token in the container, and do not request real
 tokens through chat or MCP environment settings. A documented placeholder may
 satisfy a client's local authentication check; it is not a connected account.
 
-Report success only after a credentialed request succeeds. Present a gateway's
-actual `connect_url` when one is returned. If setup requires the operator console,
+Report success only after a credentialed request succeeds. Present the actual
+link a gateway returns (`connect_url`, or `url` in its error response). If setup requires the operator console,
 explain that step accurately; do not invent an authorization link or promise
 that a pending request has completed. A bare 403 does not identify whether the
 destination, credential grant, explicit policy, or upstream service denied it.
