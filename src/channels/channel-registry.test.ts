@@ -243,6 +243,54 @@ describe('channel registry — instance keying', () => {
   });
 });
 
+describe('channel registry — setup retry', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.useFakeTimers();
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    const { teardownChannelAdapters } = await import('./channel-registry.js');
+    await teardownChannelAdapters();
+    vi.resetModules();
+  });
+
+  /** Boot one adapter whose first setup() throws an Error with this name. */
+  async function bootWithFirstSetupError(errorName: string) {
+    const reg = await import('./channel-registry.js');
+    const adapter = createMockAdapter('mock');
+    const setup = vi
+      .spyOn(adapter, 'setup')
+      .mockRejectedValueOnce(Object.assign(new Error('fetch failed'), { name: errorName }));
+    reg.registerChannelAdapter('mock', { factory: () => adapter });
+
+    const init = reg.initChannelAdapters(() => ({
+      onInbound: () => {},
+      onInboundEvent: () => {},
+      onMetadata: () => {},
+      onAction: () => {},
+    }));
+    // First retry delay is 2000ms.
+    await vi.advanceTimersByTimeAsync(2000);
+    await init;
+    return { setup, adapter, live: reg.getChannelAdapterExact('mock') };
+  }
+
+  // NetworkError: Chat SDK adapters. ConnectionError: matrix-js-sdk.
+  it.each(['NetworkError', 'ConnectionError'])('retries setup on %s and registers the adapter', async (errorName) => {
+    const { setup, adapter, live } = await bootWithFirstSetupError(errorName);
+    expect(setup).toHaveBeenCalledTimes(2);
+    expect(live).toBe(adapter);
+  });
+
+  it('does not retry any other error', async () => {
+    const { setup, live } = await bootWithFirstSetupError('MatrixError');
+    expect(setup).toHaveBeenCalledTimes(1);
+    expect(live).toBeUndefined();
+  });
+});
+
 describe('channel + router integration', () => {
   beforeEach(async () => {
     if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
