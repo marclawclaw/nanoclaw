@@ -55,6 +55,7 @@ import {
   type GatewaySessionInput,
   type GatewaySessionLease,
 } from './gateway-providers/index.js';
+import { clearGatewayNotice, noticeForGatewayError, noticeForStoppedSession } from './gateway-notice.js';
 import { releaseGatewaySession, type GatewaySessionControl } from './gateway-session-lifecycle.js';
 import { initGroupFilesystem } from './group-init.js';
 import { getAgentMailbox } from './mailbox/index.js';
@@ -679,8 +680,9 @@ async function stopIfOffNetworkPolicy(sessionId: string, runtime: ActiveSessionR
 
 /** Returns true when registration reports an already-unavailable lease synchronously. */
 function armGatewayAvailability(sessionId: string, gateway: GatewaySessionControl): boolean {
-  return watchGatewayAvailability(gateway.lease, gateway.controller.signal, (reason) => {
+  return watchGatewayAvailability(gateway.lease, gateway.controller.signal, (reason, userMessage) => {
     log.error('Gateway session became unavailable; stopping agent runtime', { sessionId, reason });
+    void noticeForStoppedSession(sessionId, userMessage);
     killContainer(sessionId, 'gateway-unavailable');
   });
 }
@@ -689,18 +691,31 @@ function armGatewayAvailability(sessionId: string, gateway: GatewaySessionContro
 export function watchGatewayAvailability(
   gateway: GatewaySessionLease,
   signal: AbortSignal,
-  onUnavailable: (reason: string) => void,
+  onUnavailable: (reason: string, userMessage?: string) => void,
 ): boolean {
   let unavailable = false;
-  gateway.onUnavailable?.((reason) => {
+  gateway.onUnavailable?.((...report) => {
     if (signal.aborted) return;
     unavailable = true;
-    onUnavailable(reason);
+    onUnavailable(...report);
   });
   return unavailable;
 }
 
 async function ensureGatewaySession(input: GatewaySessionInput): Promise<GatewaySessionControl> {
+  const { sessionId } = input.key;
+  try {
+    const session = await openGatewaySession(input);
+    clearGatewayNotice(sessionId);
+    return session;
+  } catch (err) {
+    // Only a wake has a message waiting; a survivor that could not be adopted is woken again if it does.
+    if (input.disposition === 'create') void noticeForGatewayError(sessionId, err);
+    throw err;
+  }
+}
+
+async function openGatewaySession(input: GatewaySessionInput): Promise<GatewaySessionControl> {
   if (gatewayUnavailableReason) {
     throw new Error(`Gateway session admission is closed: ${gatewayUnavailableReason}`);
   }

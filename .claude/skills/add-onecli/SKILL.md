@@ -21,11 +21,18 @@ payload/src/gateway-providers/onecli-provider-credentials.ts -> src/gateway-prov
 payload/src/gateway-providers/onecli-provider-credentials.test.ts -> src/gateway-providers/onecli-provider-credentials.test.ts
 payload/src/gateway-providers/onecli-sessions.ts -> src/gateway-providers/onecli-sessions.ts
 payload/src/gateway-providers/onecli-sessions.test.ts -> src/gateway-providers/onecli-sessions.test.ts
+payload/src/gateway-providers/onecli-relay.ts -> src/gateway-providers/onecli-relay.ts
+payload/src/gateway-providers/onecli-relay.test.ts -> src/gateway-providers/onecli-relay.test.ts
+payload/src/gateway-providers/onecli-relay-ca.ts -> src/gateway-providers/onecli-relay-ca.ts
+payload/src/gateway-providers/onecli-relay-ca.test.ts -> src/gateway-providers/onecli-relay-ca.test.ts
+payload/src/gateway-providers/onecli-shared.ts -> src/gateway-providers/onecli-shared.ts
+payload/src/gateway-providers/onecli-shared.test.ts -> src/gateway-providers/onecli-shared.test.ts
 payload/src/gateway-providers/onecli.test.ts -> src/gateway-providers/onecli.test.ts
 payload/src/gateway-providers/onecli-install.test.ts -> src/gateway-providers/onecli-install.test.ts
 payload/container/skills/onecli-gateway/SKILL.md -> container/skills/onecli-gateway/SKILL.md
 payload/container/skills/onecli-gateway/instructions.md -> container/skills/onecli-gateway/instructions.md
 payload/docs/onecli-upgrades.md -> docs/onecli-upgrades.md
+payload/docs/onecli-shared.md -> docs/onecli-shared.md
 ```
 
 ## Register once
@@ -53,6 +60,14 @@ Setup gives this install its own OneCLI key (Manage and Approve) and vault, and 
 ```nc:run effect:external
 pnpm exec tsx .claude/skills/add-onecli/scripts/setup.ts
 ```
+
+## A shared OneCLI on another machine
+
+When the OneCLI runs on another machine behind a web server and only its port
+443 is reachable, or this install must hold no key that manages OneCLI, follow
+[A shared OneCLI](payload/docs/onecli-shared.md) (`scripts/connect-shared.ts`)
+instead of giving setup a key. Setup run again on such an install only checks
+the connection.
 
 ## Provider credentials
 
@@ -114,7 +129,7 @@ pnpm run build
 ```
 
 ```nc:run effect:test
-pnpm exec vitest run src/gateway-providers/onecli-files.test.ts src/gateway-providers/onecli-chatgpt-stub.test.ts src/gateway-providers/onecli-install.test.ts src/gateway-providers/onecli-provider-credentials.test.ts src/gateway-providers/onecli-sessions.test.ts src/gateway-providers/onecli.test.ts src/gateway-providers/gateway-provider-registry.test.ts src/gateway-approval-coordinator.test.ts
+pnpm exec vitest run src/gateway-providers/onecli-files.test.ts src/gateway-providers/onecli-chatgpt-stub.test.ts src/gateway-providers/onecli-install.test.ts src/gateway-providers/onecli-provider-credentials.test.ts src/gateway-providers/onecli-sessions.test.ts src/gateway-providers/onecli-relay.test.ts src/gateway-providers/onecli-relay-ca.test.ts src/gateway-providers/onecli-shared.test.ts src/gateway-providers/onecli.test.ts src/gateway-providers/gateway-provider-registry.test.ts src/gateway-approval-coordinator.test.ts
 ```
 
 The setup consumer writes `NANOCLAW_GATEWAY_PROVIDER=onecli` only after every directive above succeeds. Claude authentication is then completed through `scripts/auth.ts`; credentials never enter an agent container.

@@ -17,10 +17,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { onecliSettings } from './onecli-api.js';
+import { IDENTITY_ONLY, onecliSettings } from './onecli-api.js';
 
 export function onecliEnv(root = process.cwd(), base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const { url, apiKey, vaultId } = onecliSettings(root);
+  const { url, apiKey, vaultId, identityKeys } = onecliSettings(root);
+  if (identityKeys.length) throw new Error(IDENTITY_ONLY);
   if (!url || !apiKey || !vaultId) {
     throw new Error('OneCLI is not set up for this install: run /add-onecli first.');
   }

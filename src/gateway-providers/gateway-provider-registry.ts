@@ -65,7 +65,19 @@ export interface GatewaySessionLease {
   contribution: GatewayContribution;
   /** Await cleanup. Host detachment preserves resources for the successor. */
   release?(event: GatewaySessionRelease): Promise<void>;
-  onUnavailable?(report: (reason: string) => void): void;
+  /** `userMessage` is what the chat is told; without one core says the gateway is not answering. */
+  onUnavailable?(report: (reason: string, userMessage?: string) => void): void;
+}
+
+/** Thrown by `sessions.ensure` when a person has to know why; `userMessage` goes to the chat, so it names no secret. */
+export class GatewaySessionError extends Error {
+  constructor(
+    message: string,
+    readonly userMessage: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+  }
 }
 
 export type GatewayApprovalDecision = 'approve' | 'deny' | 'unavailable';

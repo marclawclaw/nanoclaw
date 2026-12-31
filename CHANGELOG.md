@@ -4,6 +4,9 @@ All notable changes to NanoClaw will be documented in this file.
 
 ## [Unreleased]
 
+- **NanoClaw can use a OneCLI on another machine through port 443 alone, without a key that manages it.** Each vault gets one OneCLI machine identity, agents never hold a OneCLI token, and requests that need no key no longer pass through OneCLI. Move over and back with `connect-shared.ts` ([A shared OneCLI](.claude/skills/add-onecli/payload/docs/onecli-shared.md)). Codex groups are not supported on it yet.
+- **The chat says when the credential gateway is unavailable.** Before, a message waited in silence. It is still answered when the gateway is back.
+
 ## [2026.11.0] - 2026-11-20
 
 NanoClaw 2026.11.0 is the new stable release, so `/update-nanoclaw` on the default `stable` channel now offers it. 🦐 It covers everything since 2026.10.0 and was tested on the `beta` channel through nine pre-releases. Five changes you'll notice first:

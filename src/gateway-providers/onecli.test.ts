@@ -25,7 +25,8 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock('@onecli-sh/sdk', () => {
-  class OneCLIApiError extends Error {
+  class OneCLIError extends Error {}
+  class OneCLIApiError extends OneCLIError {
     constructor(
       readonly statusCode: number,
       readonly code: string,
@@ -47,7 +48,7 @@ vi.mock('@onecli-sh/sdk', () => {
       return { sandbox: () => api.sandbox(token) };
     }
   }
-  return { OneCLI, OneCLIApiError };
+  return { OneCLI, OneCLIApiError, OneCLIError };
 });
 // Per run, so parallel runs never share one data directory.
 const { ADAPTER_DATA } = vi.hoisted(() => ({

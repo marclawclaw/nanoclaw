@@ -11,6 +11,7 @@ import type * as Sdk from '@onecli-sh/sdk';
 import type { OneCLI } from '@onecli-sh/sdk';
 
 import { readEnvFile } from '../../../../src/env.js';
+import { IdentityPool, SHARED_SETTINGS, sharedSettings } from '../payload/src/gateway-providers/onecli-shared.js';
 
 /**
  * The SDK, loaded when a script first talks to OneCLI: the skill installs it
@@ -30,14 +31,33 @@ export function apiError(err: unknown): { status: number; code: string; issue?: 
 }
 
 export interface OneCLIConnection {
+  /** Manages the vault. Throws for an install that holds machine identities only. */
   client: OneCLI;
   url: string;
   vaultId: string;
+  /** With machine identities: the one of this vault, which reads its services and changes this install's sessions. */
+  identityOf?(vaultId: string): Promise<OneCLI>;
 }
 
-export function onecliSettings(root = process.cwd()): { url?: string; apiKey?: string; vaultId?: string } {
-  const saved = readEnvFile(['ONECLI_URL', 'ONECLI_API_KEY', 'ONECLI_VAULT_ID'], root);
+/** What reads a vault's services and changes this install's sessions on it, whichever way the install connects. */
+export const vaultClient = async (connection: OneCLIConnection, vaultId: string): Promise<OneCLI> =>
+  connection.identityOf ? connection.identityOf(vaultId) : connection.client;
+
+export const IDENTITY_ONLY =
+  'This install connects to OneCLI with machine identities, which cannot save or change a service. Do it in the OneCLI dashboard.';
+
+export function onecliSettings(root = process.cwd()): {
+  url?: string;
+  apiKey?: string;
+  vaultId?: string;
+  identityKeys: string[];
+} {
+  const saved = readEnvFile(['ONECLI_URL', 'ONECLI_API_KEY', 'ONECLI_VAULT_ID', ...SHARED_SETTINGS], root);
+  const shared = sharedSettings(
+    Object.fromEntries(SHARED_SETTINGS.map((name) => [name, process.env[name] || saved[name]])),
+  );
   return {
+    identityKeys: shared.identityKeys,
     url: (process.env.ONECLI_URL || saved.ONECLI_URL)?.replace(/\/+$/, ''),
     apiKey: process.env.ONECLI_API_KEY || saved.ONECLI_API_KEY,
     vaultId: process.env.ONECLI_VAULT_ID || saved.ONECLI_VAULT_ID,
@@ -46,8 +66,8 @@ export function onecliSettings(root = process.cwd()): { url?: string; apiKey?: s
 
 /** Throws a message that names the missing setting; never one that holds the key. */
 export function onecliConnection(root = process.cwd()): OneCLIConnection {
-  const { url, apiKey, vaultId } = onecliSettings(root);
-  if (!url || !apiKey || !vaultId) {
+  const { url, apiKey, vaultId, identityKeys } = onecliSettings(root);
+  if (!url || !vaultId || (!apiKey && !identityKeys.length)) {
     throw new Error(
       'OneCLI is not set up for this install (ONECLI_URL, ONECLI_API_KEY and ONECLI_VAULT_ID in .env): run /add-onecli first.',
     );
@@ -56,7 +76,20 @@ export function onecliConnection(root = process.cwd()): OneCLIConnection {
   if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
     throw new Error('ONECLI_URL must be an HTTP(S) API URL without embedded credentials, query, or fragment.');
   }
-  return { client: new (sdk().OneCLI)({ key: apiKey, url }), url, vaultId };
+  if (identityKeys.length) return identityConnection(url, vaultId, identityKeys);
+  return { client: new (sdk().OneCLI)({ key: apiKey!, url }), url, vaultId };
+}
+
+export function identityConnection(url: string, vaultId: string, authKeys: readonly string[]): OneCLIConnection {
+  const pool = new IdentityPool(authKeys.map((authKey) => sdk().OneCLI.identity({ authKey, url })));
+  return {
+    url,
+    vaultId,
+    get client(): OneCLI {
+      throw new Error(IDENTITY_ONLY);
+    },
+    identityOf: async (vault) => (await pool.of(vault)) as unknown as OneCLI,
+  };
 }
 
 export interface ServiceRow {
@@ -69,9 +102,9 @@ export interface ServiceRow {
 }
 
 /** The vault's services, as the provider record matches them. Never a value. */
-export async function serviceRows(connection: OneCLIConnection): Promise<ServiceRow[]> {
+export async function serviceRows(connection: OneCLIConnection, vaultId = connection.vaultId): Promise<ServiceRow[]> {
   const rows: ServiceRow[] = [];
-  for await (const service of connection.client.services.iterate(connection.vaultId)) {
+  for await (const service of (await vaultClient(connection, vaultId)).services.iterate(vaultId)) {
     rows.push({
       id: service.id,
       name: service.name,

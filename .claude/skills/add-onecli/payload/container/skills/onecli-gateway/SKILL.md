@@ -90,8 +90,22 @@ it or enter it again.
 **`manual_approval_denied`: a person declined the call, or it waited too
 long.** Do not send it again on your own: tell the user.
 
+**`onecli_unreachable`: OneCLI cannot be reached or refuses this install.** The
+call was not sent. Tell the user, and do not look for another way to the key.
+
+**`https_only` or `websocket_unsupported`: OneCLI adds this key to `https://`
+calls only.** Use the service's https address; if it has none, tell the user.
+
+**`destination_refused`: a private address this agent may not reach.** Tell the
+user.
+
 **`session_over` or `session_paused`: this agent group's session ended or
 is paused.** Tell the user; NanoClaw starts a new session on your next run.
+
+**`$HTTPS_PROXY` ends in `:10257`:** calls to a host with no service in your
+session go straight out, so you see the service's own `401` or `403` instead of
+`no_service`. Tell the user that this agent group has no key for the service: a
+person adds it in the OneCLI dashboard and gives it to this group.
 
 **Retry once the user confirms.** After a connect link, tell the user up
 front that the first retry may return `not_in_session` until the

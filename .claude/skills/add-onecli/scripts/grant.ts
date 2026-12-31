@@ -27,7 +27,14 @@ import {
   readSessionRecord,
   updateSessionRecord,
 } from '../payload/src/gateway-providers/onecli-sessions.js';
-import { agentGroups, apiError, onecliConnection, type AgentGroupRow, type OneCLIConnection } from './onecli-api.js';
+import {
+  agentGroups,
+  apiError,
+  onecliConnection,
+  vaultClient,
+  type AgentGroupRow,
+  type OneCLIConnection,
+} from './onecli-api.js';
 
 const dataDir = (root: string) => path.join(root, 'data');
 
@@ -90,8 +97,8 @@ export function parseGrantArgs(argv: string[]): GrantArgs {
 
 /** Read, or set, what agent sessions may do with a service of the install's vault. */
 export async function serviceLevel(connection: OneCLIConnection, args: GrantArgs) {
-  const service = await resolveService(connection, connection.vaultId, args.service!);
   const { client } = connection;
+  const service = await resolveService(connection, connection.vaultId, args.service!);
   let permissions = await client.services.getPermissions(service.id);
   if (args.level) {
     // The write replaces every tool's level: keep the ones not named here.
@@ -113,7 +120,7 @@ export async function serviceLevel(connection: OneCLIConnection, args: GrantArgs
 
 async function resolveService(connection: OneCLIConnection, vaultId: string, ref: string) {
   const matches = [];
-  for await (const service of connection.client.services.iterate(vaultId)) {
+  for await (const service of (await vaultClient(connection, vaultId)).services.iterate(vaultId)) {
     if (service.id === ref || service.name === ref) matches.push(service);
   }
   if (matches.length > 1) throw new Error(`More than one service in the vault is named ${ref}: use its id`);
@@ -124,8 +131,12 @@ async function resolveService(connection: OneCLIConnection, vaultId: string, ref
 export async function listGrants(connection: OneCLIConnection, groups: AgentGroupRow[], root: string) {
   const record = readSessionRecord(dataDir(root));
   const services = [];
-  for await (const service of connection.client.services.iterate(connection.vaultId)) {
-    services.push({ id: service.id, name: service.name, kind: service.kind, host: service.hosts[0] ?? null });
+  const elsewhere = groups.flatMap((group) => record.groups[group.id]?.vaultId ?? []);
+  for (const vault of new Set([connection.vaultId, ...elsewhere])) {
+    for await (const service of (await vaultClient(connection, vault)).services.iterate(vault)) {
+      const { id, name, kind, hosts } = service;
+      services.push({ id, name, kind, host: hosts[0] ?? null, ...(vault === connection.vaultId ? {} : { vault }) });
+    }
   }
   return {
     vault: connection.vaultId,
@@ -171,8 +182,9 @@ export async function changeGrant(
       const session = entry.session?.id ?? null;
       if (session) {
         try {
-          if (give) await connection.client.agentSessions.addService(session, service.id);
-          else await connection.client.agentSessions.removeService(session, service.id);
+          const { agentSessions } = await vaultClient(connection, entry.session!.vaultId);
+          if (give) await agentSessions.addService(session, service.id);
+          else await agentSessions.removeService(session, service.id);
         } catch (err) {
           // An ended session takes nothing: the group's next one starts with its grants.
           const status = apiError(err)?.status;

@@ -103,6 +103,14 @@ but preserves resources for a successor. A failed runtime stop also detaches,
 because the runtime may still be alive. Core releases the session claim before
 awaiting cleanup so a cleanup failure cannot leak the claim.
 
+**An unavailable gateway is said in chat.** When `ensure` fails, or a lease
+reports `onUnavailable` while its agent has a message to answer, core sends the
+session's chat one notice per outage (`src/gateway-notice.ts`); the message stays
+pending and the sweep retries it. An adapter that knows the reason throws
+`GatewaySessionError`, or passes a second argument to the `onUnavailable`
+report: that `userMessage` is shown as it is, so it names no secret. Without
+one core uses plain words and keeps the error in the log.
+
 **The lease's `contribution` is typed.** `env`, `mounts`, `containers`, lineage `labels`, and a
 `networkAccess` intent — never raw runtime flags. It is merged
 into the `SessionSpec` _before_ validation, so admission judges the whole

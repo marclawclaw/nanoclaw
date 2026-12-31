@@ -1,8 +1,8 @@
 import { normalizeGatewayApprovalSummary } from '../gateway-approval-summary.js';
 /** OneCLI typed configuration and supervised native approval adapter. */
-import { OneCLI, OneCLIApiError, type Approval } from '@onecli-sh/sdk';
+import { OneCLI, OneCLIApiError, OneCLIError, type Approval } from '@onecli-sh/sdk';
 
-import { DATA_DIR } from '../config.js';
+import { DATA_DIR, INSTALL_SLUG } from '../config.js';
 import { combinedCaBundle, stageOnecliFile } from './onecli-files.js';
 import { storedAccountId, stubNeedsAccountId, withAccountId, withoutPlanClaim } from './onecli-chatgpt-stub.js';
 import {
@@ -11,6 +11,7 @@ import {
   providerCredentialFile,
   type ProviderCredentialRecord,
   readProviderCredentials,
+  savedProviderCredentials,
   RecordLockedError,
   unrecordedModelKeys,
   updateProviderCredentials,
@@ -22,10 +23,14 @@ import {
   readSessionRecord,
   updateSessionRecord,
 } from './onecli-sessions.js';
+import { hostMatches, OnecliRelay, type RelayRoute } from './onecli-relay.js';
+import { RelayCa } from './onecli-relay-ca.js';
+import { IdentityPool, relayAddress, relaySecret, SHARED_SETTINGS, sharedSettings } from './onecli-shared.js';
 import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
 
 import {
+  GatewaySessionError,
   registerGatewayProvider,
   type GatewayApprovalDecision,
   type GatewayApprovalRequest,
@@ -42,6 +47,7 @@ const env = readEnvFile([
   'ONECLI_GATEWAY_CONTAINER',
   'ANTHROPIC_BASE_URL',
   'ONECLI_CONSOLE_URL',
+  ...SHARED_SETTINGS,
 ]);
 const onecliUrl = process.env.ONECLI_URL || env.ONECLI_URL;
 const onecliApiKey = process.env.ONECLI_API_KEY || env.ONECLI_API_KEY;
@@ -49,11 +55,38 @@ const vaultId = process.env.ONECLI_VAULT_ID || env.ONECLI_VAULT_ID;
 const gatewayContainer = process.env.ONECLI_GATEWAY_CONTAINER || env.ONECLI_GATEWAY_CONTAINER || 'onecli-gateway';
 const anthropicBaseUrl = process.env.ANTHROPIC_BASE_URL || env.ANTHROPIC_BASE_URL;
 const apiBase = (onecliUrl || 'https://api.onecli.sh').replace(/\/+$/, '');
+const shared = sharedSettings(
+  Object.fromEntries(SHARED_SETTINGS.map((name) => [name, process.env[name] || env[name]] as const)),
+);
 // Made on first use: the SDK refuses to start without a key.
 let onecliClient: OneCLI | undefined;
 const onecli = () => (onecliClient ??= new OneCLI({ url: apiBase, key: onecliApiKey }));
-const healthUrl = new URL('/v1/health', onecliUrl || 'https://api.onecli.sh').toString();
-const liveLeases = new Set<{ unavailable?: string; notify?: (reason: string) => void }>();
+
+/** What starts and changes this install's sessions on one vault: a managing key, or that vault's identity. */
+type VaultClient = Pick<OneCLI, 'services'> & {
+  agentSessions: Pick<OneCLI['agentSessions'], 'create' | 'get' | 'addService'>;
+};
+let identities: IdentityPool<ReturnType<typeof OneCLI.identity>> | undefined;
+async function vaultClient(vault: string): Promise<VaultClient> {
+  if (!shared.identityKeys.length) return onecli();
+  identities ??= new IdentityPool(shared.identityKeys.map((authKey) => OneCLI.identity({ authKey, url: apiBase })));
+  return (await identities.of(vault)) as unknown as VaultClient;
+}
+
+const healthUrls = [
+  new URL('/v1/health', onecliUrl || 'https://api.onecli.sh').toString(),
+  // Behind a web server the API can answer while the gateway does not.
+  ...(shared.gatewayUrl ? [`${shared.gatewayUrl}/healthz`] : []),
+];
+/** Across a network one lost probe is not an outage. */
+const FAILURES_TO_OUTAGE = shared.gatewayUrl ? 3 : 1;
+let failures = 0;
+interface LiveLease {
+  groupId: string;
+  unavailable?: [reason: string, userMessage?: string];
+  notify?: (reason: string, userMessage?: string) => void;
+}
+const liveLeases = new Set<LiveLease>();
 let healthTimer: NodeJS.Timeout | null = null;
 let probing = false;
 
@@ -223,6 +256,8 @@ export async function claudeAuthEnv(
   baseUrl = anthropicBaseUrl,
 ): Promise<Record<string, string>> {
   if (provider !== 'claude' || baseUrl) return {};
+  // An identity may not read a key's kind. OneCLI 3.5 sends whichever kind the vault holds in place of this one.
+  if (shared.identityKeys.length) return { ANTHROPIC_API_KEY: 'placeholder' };
   const response = await fetch(`${apiBase}/v1/secrets`, {
     headers: { Authorization: `Bearer ${onecliApiKey ?? ''}`, 'X-Workspace-Id': vault },
     signal: AbortSignal.timeout(5_000),
@@ -245,32 +280,64 @@ export async function claudeAuthEnv(
 function stopHealthMonitor(): void {
   if (healthTimer) clearInterval(healthTimer);
   healthTimer = null;
+  failures = 0;
+}
+
+const place = () => new URL(apiBase).host;
+const outageMessage = () =>
+  `⚠️ I can't answer right now: OneCLI on ${place()}, which holds my keys, is not responding. ` +
+  "Your message is saved, and I'll answer it when OneCLI is back.";
+
+async function checkHealth(): Promise<void> {
+  await Promise.all(
+    healthUrls.map(async (url) => {
+      const response = await fetch(url, { signal: AbortSignal.timeout(5_000) });
+      if (!response.ok) throw new Error(`${new URL(url).pathname}: status ${response.status}`);
+    }),
+  ).catch((err: unknown) => {
+    throw new GatewaySessionError(`OneCLI is not answering: ${(err as Error).message}`, outageMessage(), {
+      cause: err,
+    });
+  });
+}
+
+function reportUnavailable(leases: Iterable<LiveLease>, reason: string, userMessage: string): void {
+  for (const lease of leases) {
+    lease.unavailable = [reason, userMessage];
+    lease.notify?.(reason, userMessage);
+  }
 }
 
 async function probeHealth(): Promise<void> {
   if (probing || liveLeases.size === 0) return;
   probing = true;
   try {
-    const response = await fetch(healthUrl, { signal: AbortSignal.timeout(5_000) });
-    if (!response.ok) throw new Error(`status ${response.status}`);
+    await checkHealth();
+    failures = 0;
   } catch (err) {
+    failures += 1;
+    if (failures < FAILURES_TO_OUTAGE) {
+      log.warn('OneCLI gateway health check failed', { failures, err });
+      return;
+    }
     const reason = 'OneCLI gateway unavailable';
     log.error(reason, { err });
     stopHealthMonitor();
-    for (const lease of liveLeases) {
-      lease.unavailable = reason;
-      lease.notify?.(reason);
-    }
+    reportUnavailable(liveLeases, reason, outageMessage());
   } finally {
     probing = false;
   }
 }
 
-function monitorLease(signal: AbortSignal): Pick<GatewaySessionLease, 'onUnavailable'> {
-  const lease: { unavailable?: string; notify?: (reason: string) => void } = {};
+function monitorLease(groupId: string, signal: AbortSignal): Pick<GatewaySessionLease, 'onUnavailable'> {
+  const lease: LiveLease = { groupId };
   liveLeases.add(lease);
   if (!healthTimer) {
-    healthTimer = setInterval(() => void probeHealth(), 5_000);
+    let tick = 0;
+    healthTimer = setInterval(() => {
+      void probeHealth();
+      if (shared.gatewayUrl && ++tick % 3 === 0) void refreshRoutes();
+    }, 5_000);
     healthTimer.unref();
   }
   const close = () => {
@@ -282,18 +349,58 @@ function monitorLease(signal: AbortSignal): Pick<GatewaySessionLease, 'onUnavail
   return {
     onUnavailable(report) {
       lease.notify = report;
-      if (lease.unavailable) report(lease.unavailable);
+      if (lease.unavailable) report(...lease.unavailable);
     },
   };
 }
 
+const apiErrorOf = (err: unknown): OneCLIApiError | undefined =>
+  [err, (err as Error).cause].find((candidate) => candidate instanceof OneCLIApiError) as OneCLIApiError | undefined;
+
+/** The error as the chat hears it: what is wrong with OneCLI and who can fix it, never a detail of a key. */
+function sessionError(err: unknown): Error {
+  if (err instanceof GatewaySessionError) return err;
+  const message = (err as Error).message;
+  const cause = apiErrorOf(err);
+  const inDashboard = `Someone needs to fix this in the OneCLI dashboard. Your message is saved, and I'll answer it after that.`;
+  if (cause?.code === 'session_paused') {
+    return new GatewaySessionError(
+      message,
+      `⚠️ I can't answer right now: my access is paused in OneCLI. ${inDashboard}`,
+      {
+        cause: err,
+      },
+    );
+  }
+  if (cause && [401, 403].includes(cause.statusCode)) {
+    const what = shared.identityKeys.length ? 'machine identity' : 'key';
+    return new GatewaySessionError(
+      message,
+      `⚠️ I can't answer right now: OneCLI on ${place()} refuses my ${what}. It may be paused, deleted or revoked. ${inDashboard}`,
+      { cause: err },
+    );
+  }
+  // An answer that is not an outage is this install's own setup: say so, and leave the detail to the log.
+  if (cause && cause.statusCode < 500 && cause.statusCode !== 429) {
+    return new GatewaySessionError(
+      message,
+      "⚠️ I can't answer right now: OneCLI would not start a session for me. The reason is in NanoClaw's log. Your message is saved.",
+      { cause: err },
+    );
+  }
+  // The SDK's own error without a status: no answer. Anything else is not about OneCLI, so core words it.
+  return cause || err instanceof OneCLIError
+    ? new GatewaySessionError(message, outageMessage(), { cause: err })
+    : (err as Error);
+}
+
 export interface ProviderGrantOptions {
-  client?: OneCLI;
+  client?: VaultClient;
   dataDir?: string;
 }
 
 /** A vault's services in the shape the provider record matches (1.x's secret rows): never a value. */
-async function vaultServices(client: OneCLI, vault: string) {
+async function vaultServices(client: Pick<OneCLI, 'services'>, vault: string) {
   const services: Array<{ id: string; name: string; type: string; hostPattern?: string }> = [];
   for await (const service of client.services.iterate(vault)) {
     services.push({
@@ -319,7 +426,7 @@ export async function grantProviderCredentials(
   provider: string,
   opts: ProviderGrantOptions = {},
 ): Promise<string[]> {
-  const client = opts.client ?? onecli();
+  const client = opts.client ?? (await vaultClient(session.vaultId));
   const dataDir = opts.dataDir ?? DATA_DIR;
   const held = new Set((await client.agentSessions.get(session.id)).services.map((s) => s.id));
 
@@ -344,7 +451,14 @@ export async function grantProviderCredentials(
       adopt(record);
     }
   }
-  const ids = (record.providers[provider] ?? []).filter((id) => live.has(id));
+  let ids = (record.providers[provider] ?? []).filter((id) => live.has(id));
+  if (!ids.length && shared.identityKeys.length) {
+    // Keys reach a shared OneCLI through its dashboard, where no login records them. An
+    // identity's vault is this install's own, so its one model key is the group's.
+    ids = savedProviderCredentials(provider, vault).ids;
+    const only = ids.length ? [] : unrecordedModelKeys(record, provider, vault);
+    if (only.length === 1) ids = [only[0].id];
+  }
   const missing = ids.filter((id) => !held.has(id));
   for (const id of missing) await client.agentSessions.addService(session.id, id);
   if (ids.length === 0) {
@@ -379,15 +493,15 @@ function sessionOver(err: unknown): boolean {
 }
 
 /** Two live sessions on one vault cannot share a name: on a clash the group id goes beside it. */
-async function startSession(input: GatewaySessionInput, vault: string, services: string[]) {
+async function startSession(input: GatewaySessionInput, client: VaultClient, vault: string, services: string[]) {
   const base = { vaultId: vault, services, noExpiry: true as const };
   const name = (input.groupName || input.key.agentGroupId).slice(0, 64);
   try {
-    return await onecli().agentSessions.create({ ...base, name });
+    return await client.agentSessions.create({ ...base, name });
   } catch (err) {
     if (!(err instanceof OneCLIApiError && err.statusCode === 409 && err.details[0]?.issue === 'name_taken')) throw err;
     const suffix = ` (${input.key.agentGroupId})`;
-    return onecli().agentSessions.create({ ...base, name: `${name.slice(0, 64 - suffix.length)}${suffix}` });
+    return client.agentSessions.create({ ...base, name: `${name.slice(0, 64 - suffix.length)}${suffix}` });
   }
 }
 
@@ -411,7 +525,8 @@ async function groupSession(input: GatewaySessionInput): Promise<ReadySession> {
       log.warn('OneCLI agent session is over', { agentGroupId: groupId, sessionId: recorded.id });
     }
   }
-  if (input.disposition === 'adopt') {
+  // Behind the relay a surviving container holds no OneCLI token, so its group's session can be replaced under it.
+  if (input.disposition === 'adopt' && !shared.gatewayUrl) {
     throw new Error(`Agent group ${groupId} has no live OneCLI session to adopt; the container restarts`);
   }
   return updateSessionRecord(DATA_DIR, async (record): Promise<ReadySession> => {
@@ -422,17 +537,22 @@ async function groupSession(input: GatewaySessionInput): Promise<ReadySession> {
     }
     const vault = entry.vaultId ?? vaultId;
     if (!vault) throw new Error('OneCLI is not configured: ONECLI_VAULT_ID must be set (run /add-onecli setup)');
-    const live = new Set((await vaultServices(onecli(), vault)).map((service) => service.id));
+    const client = await vaultClient(vault);
+    const live = new Set((await vaultServices(client, vault)).map((service) => service.id));
     const created = await startSession(
       input,
+      client,
       vault,
       entry.grants.filter((id) => live.has(id)),
     );
     entry.session = { id: created.id, token: created.token, vaultId: vault };
+    if (shared.gatewayUrl && input.provider) entry.provider = input.provider;
     log.info('OneCLI agent session started', { agentGroupId: groupId, sessionId: created.id });
     return { session: entry.session, env: created.env };
   });
 }
+
+const recordedProvider = (groupId: string) => readSessionRecord(DATA_DIR).groups[groupId]?.provider;
 
 // One in-flight agent setup per agent group and provider in this host process:
 // concurrent spawns share one session lookup and one grants check.
@@ -440,7 +560,8 @@ const agentSetup = new Map<string, Promise<ReadySession>>();
 
 function ensureAgentReady(input: GatewaySessionInput): Promise<ReadySession> {
   const identifier = input.key.agentGroupId;
-  const provider = input.provider;
+  // An adopted container names no provider; a session started for it still needs its model key.
+  const provider = input.provider ?? (shared.gatewayUrl ? recordedProvider(identifier) : undefined);
   const key = `${identifier}\0${provider ?? ''}`;
   const inFlight = agentSetup.get(key);
   if (inFlight) return inFlight;
@@ -470,33 +591,162 @@ function ensureAgentReady(input: GatewaySessionInput): Promise<ReadySession> {
   return setup;
 }
 
+// ── The relay (ONECLI_GATEWAY_URL) ──────────────────────────────────────
+
+const routes = new Map<string, RelayRoute>();
+/** The last input a group's session was made for, to make another one while its containers run. */
+const relayed = new Map<string, GatewaySessionInput>();
+let relayStart: Promise<{ relay: OnecliRelay; ca: RelayCa }> | undefined;
+
+function startRelay(): Promise<{ relay: OnecliRelay; ca: RelayCa }> {
+  relayStart ??= (async () => {
+    const ca = RelayCa.open(DATA_DIR, INSTALL_SLUG);
+    const relay = new OnecliRelay({
+      gatewayUrl: shared.gatewayUrl!,
+      secret: relaySecret(DATA_DIR),
+      ca,
+      route: (groupId) => routes.get(groupId),
+      renew: renewSession,
+      unreachable: () => void probeHealth(),
+      privateHosts: shared.privateHosts,
+    });
+    const address = relayAddress(shared.relayAddress);
+    await relay.listen(shared.relayPort, address);
+    log.info('OneCLI relay listening', { address, port: shared.relayPort });
+    return { relay, ca };
+  })().catch((err: Error) => {
+    relayStart = undefined;
+    throw new GatewaySessionError(
+      `OneCLI relay could not start: ${err.message}`,
+      "⚠️ I can't answer right now: the relay to OneCLI could not start on my own machine. The reason is in NanoClaw's log. Your message is saved.",
+      { cause: err },
+    );
+  });
+  return relayStart;
+}
+
+/** Reads which hosts the group's session has a service for. The call itself also proves the token still works. */
+async function readRoute(session: GroupSession): Promise<RelayRoute> {
+  const hosts = new Set<string>();
+  for await (const service of OneCLI.agentSession({ token: session.token, url: apiBase }).iterateServices()) {
+    for (const host of service.hosts) hosts.add(host);
+  }
+  return { token: session.token, hosts: [...hosts] };
+}
+
+const renewals = new Map<string, Promise<string>>();
+
+/** A group's session ended while its containers run: start the next one, once, however many calls noticed. */
+function renewSession(groupId: string, deadToken: string): Promise<string> {
+  const current = routes.get(groupId)?.token;
+  if (current && current !== deadToken) return Promise.resolve(current);
+  const inFlight = renewals.get(groupId);
+  if (inFlight) return inFlight;
+  const renewal = (async () => {
+    const input = relayed.get(groupId);
+    if (!input) throw new Error(`Agent group ${groupId} has no OneCLI session to renew`);
+    try {
+      const { session } = await ensureAgentReady({ ...input, disposition: 'create' });
+      routes.set(groupId, await readRoute(session));
+      return session.token;
+    } catch (err) {
+      const failure = sessionError(err);
+      // Refused for good, not unreachable: the health check would never see it.
+      if (apiErrorOf(err)) {
+        const leases = [...liveLeases].filter((lease) => lease.groupId === groupId);
+        const { userMessage } = failure as GatewaySessionError;
+        reportUnavailable(leases, `OneCLI session could not be renewed: ${failure.message}`, userMessage);
+      }
+      throw failure;
+    }
+  })().finally(() => renewals.delete(groupId));
+  renewals.set(groupId, renewal);
+  return renewal;
+}
+
+/** Keep each running group's hosts current, so a grant works without a restart, and replace a session that ended. */
+async function refreshRoutes(): Promise<void> {
+  for (const groupId of new Set([...liveLeases].map((lease) => lease.groupId))) {
+    const session = readSessionRecord(DATA_DIR).groups[groupId]?.session;
+    if (!session || renewals.has(groupId)) continue;
+    try {
+      routes.set(groupId, await readRoute(session));
+    } catch (err) {
+      if (err instanceof OneCLIApiError && err.statusCode < 500 && err.statusCode !== 429) {
+        await renewSession(groupId, session.token).catch(() => undefined);
+      } else log.warn('OneCLI services could not be read; keeping the last ones', { agentGroupId: groupId, err });
+    }
+  }
+}
+
+/** The session's environment for a container behind the relay: the relay's address and nothing of OneCLI's. */
+export function relayEnv(
+  sessionEnv: Record<string, string>,
+  proxyUrl: string,
+  hosts: readonly string[],
+): Record<string, string> {
+  const out = { ...sessionEnv };
+  for (const name of Object.keys(out))
+    if (name.startsWith('ONECLI_') && name !== 'ONECLI_GIT_CONFIG_AT') delete out[name];
+  for (const name of ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) out[name] = proxyUrl;
+  out.NO_PROXY = out.no_proxy = 'localhost,127.0.0.1';
+  // A placeholder nobody replaces makes GitHub refuse even public reads.
+  if (!hosts.some((pattern) => hostMatches('api.github.com', pattern))) delete out.GH_TOKEN;
+  return out;
+}
+
 async function ensureSession(input: GatewaySessionInput, signal: AbortSignal): Promise<GatewaySessionLease> {
+  try {
+    return await openSession(input, signal);
+  } catch (err) {
+    throw sessionError(err);
+  }
+}
+
+async function openSession(input: GatewaySessionInput, signal: AbortSignal): Promise<GatewaySessionLease> {
+  const groupId = input.key.agentGroupId;
+  if (shared.identityKeys.length && input.provider === 'codex') {
+    throw new GatewaySessionError(
+      'Codex needs its login stand-in from OneCLI, which a machine identity may not read',
+      "⚠️ I can't answer: this group runs on Codex, which does not work with OneCLI machine identities yet. Switch the group to another provider.",
+    );
+  }
+  const relay = shared.gatewayUrl ? await startRelay() : undefined;
+  // The API can answer while the gateway does not: never start an agent whose every call would fail.
+  if (relay) await checkHealth();
   // The OneCLI agent identifier is always the agent group id — stable across
   // sessions and reversible via getAgentGroup() for approval routing.
   const { session, env: sessionEnv } = await ensureAgentReady(input);
-  const warning = remoteProxyWarning(apiBase, sessionEnv);
+  const warning = relay ? undefined : remoteProxyWarning(apiBase, sessionEnv);
   if (warning && !remoteProxyWarned) {
     remoteProxyWarned = true;
     log.warn(warning);
   }
+  let env: Record<string, string>;
+  if (relay) {
+    const route = await readRoute(session);
+    routes.set(groupId, route);
+    relayed.set(groupId, input);
+    env = relayEnv(sessionEnv, relay.relay.proxyUrl(groupId, 'host.docker.internal'), route.hosts);
+  } else env = containerEnv(sessionEnv);
   const config: ContainerConfig = {
-    env: containerEnv(sessionEnv),
-    caCertificate: await gatewayCa(),
+    env,
+    caCertificate: relay ? relay.ca.certificate : await gatewayCa(),
     caCertificateContainerPath: sessionEnv.NODE_EXTRA_CA_CERTS,
     credentialStubs: await credentialStubs(input.provider, session.vaultId),
   };
   const accountId = await stubAccountId(config, session.vaultId);
   const claudeEnv = await claudeAuthEnv(input.provider, session.vaultId);
-  log.info('OneCLI gateway applied', { agentGroupId: input.key.agentGroupId, sessionId: input.key.sessionId });
-  const contribution = withProviderEnv(contributionFromConfig(config, input.key.agentGroupId, DATA_DIR, accountId));
+  log.info('OneCLI gateway applied', { agentGroupId: groupId, sessionId: input.key.sessionId });
+  const contribution = withProviderEnv(contributionFromConfig(config, groupId, DATA_DIR, accountId));
   return {
-    ...monitorLease(signal),
+    ...monitorLease(groupId, signal),
     contribution: {
       ...contribution,
       env: { ...contribution.env, ...claudeEnv },
       networkAccess: {
         endpoint: 'host.docker.internal',
-        target: { kind: 'runtime', identity: gatewayContainer },
+        target: relay ? { kind: 'host' } : { kind: 'runtime', identity: gatewayContainer },
       },
     },
   };
@@ -509,8 +759,14 @@ async function subscribeApprovals(
   scope?: GatewayApprovalScope,
 ): Promise<void> {
   if (!scope) throw new Error('OneCLI approval subscription requires installation ownership scope');
+  if (shared.identityKeys.length && !shared.approveKey) {
+    // An identity cannot answer a held call: a person does, in the OneCLI dashboard.
+    log.info('OneCLI approvals are answered in the OneCLI dashboard (no ONECLI_APPROVE_KEY)');
+    if (!signal.aborted) await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+    return;
+  }
   const subscribedAt = Date.now();
-  const client = onecli();
+  const client = shared.identityKeys.length ? new OneCLI({ url: apiBase, key: shared.approveKey }) : onecli();
   const seen = new Set<string>();
   const unreadable = new Set<string>();
   const answer = async (request: Approval, agentGroupId: string) => {

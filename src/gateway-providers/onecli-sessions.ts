@@ -22,6 +22,8 @@ export interface GroupEntry {
   vaultId?: string;
   session?: GroupSession;
   grants: string[];
+  /** The agent provider the group last started on: a session renewed under a running container needs its model key. */
+  provider?: string;
 }
 
 export interface SessionRecord {
@@ -58,7 +60,8 @@ function isEntry(value: unknown): value is GroupEntry {
     (entry.vaultId === undefined || isId(entry.vaultId)) &&
     (entry.session === undefined || isSession(entry.session)) &&
     Array.isArray(entry.grants) &&
-    entry.grants.every(isId)
+    entry.grants.every(isId) &&
+    (entry.provider === undefined || typeof entry.provider === 'string')
   );
 }
 

@@ -36,7 +36,7 @@ import {
   readSessionRecord,
   updateSessionRecord,
 } from '../payload/src/gateway-providers/onecli-sessions.js';
-import { agentGroups, apiError, sdk, type AgentGroupRow } from './onecli-api.js';
+import { agentGroups, apiError, onecliConnection, sdk, serviceRows, type AgentGroupRow } from './onecli-api.js';
 import { readLegacyGrants, snapshotLegacyGrants } from './legacy-grants.js';
 
 const LOCAL_BIN = path.join(os.homedir(), '.local', 'bin');
@@ -730,7 +730,32 @@ function ensureCli(): string | undefined {
   return undefined;
 }
 
+async function checkShared(): Promise<void> {
+  const connection = onecliConnection();
+  const services = await serviceRows(connection).catch((err: Error) =>
+    failed({
+      INSTALLED: true,
+      REMOTE: true,
+      ERROR: 'shared_onecli_unavailable',
+      HINT: `The shared OneCLI at ${connection.url} did not accept this install's machine identity: ${err.message}`,
+    }),
+  );
+  emitStatus('ONECLI', {
+    INSTALLED: true,
+    REMOTE: true,
+    REUSED: true,
+    SHARED: true,
+    ONECLI_URL: connection.url,
+    VAULT: connection.vaultId,
+    SERVICES: services.length,
+    STATUS: 'success',
+    LOG: 'logs/setup.log',
+  });
+}
+
 export async function run(args: string[]): Promise<void> {
+  // A shared OneCLI is set up by connect-shared.ts. An update that runs this again only checks it.
+  if (readEnvFile(['ONECLI_IDENTITY_KEYS']).ONECLI_IDENTITY_KEYS) return checkShared();
   const requestedRemote = process.env.NANOCLAW_ONECLI_API_HOST?.trim();
   if (requestedRemote && !args.includes('--remote-url')) args = [...args, '--remote-url', requestedRemote];
   const remoteUrlIdx = args.indexOf('--remote-url');
