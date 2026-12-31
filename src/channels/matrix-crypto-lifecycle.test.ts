@@ -8,6 +8,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const calls: string[] = [];
+let persistImpl: () => Promise<void> = async () => {};
+let uploadKeys: (body?: string) => Promise<unknown> = async () => undefined;
+let initializeAdapter = false;
 let restoreImpl: () => Promise<boolean> = async () => true;
 let registration: { factory: () => unknown } | undefined;
 
@@ -29,10 +32,26 @@ vi.mock('./matrix-idb-persist.js', () => ({
   },
   persistCryptoStore: async () => {
     calls.push('persist');
+    await persistImpl();
   },
 }));
 vi.mock('@beeper/chat-adapter-matrix', () => ({
   createMatrixAdapter: () => ({
+    client: null as unknown,
+    // Like the real adapter: a new client, crypto on it, then it can upload.
+    async initialize() {
+      const http = {
+        authedRequest: async (_method: string, path: string, _query?: unknown, _body?: string) => {
+          calls.push(`request ${path}`);
+          return 'response';
+        },
+      };
+      this.client = { http };
+      await this.maybeInitE2EE();
+      uploadKeys = (body = 'keys 1') => http.authedRequest('POST', '/_matrix/client/v3/keys/upload', undefined, body);
+      await http.authedRequest('POST', '/_matrix/client/v3/keys/query');
+    },
+    async maybeInitE2EE() {},
     liveSyncReady: true,
     postMessage: async () => undefined,
     startTyping: async () => undefined,
@@ -41,9 +60,10 @@ vi.mock('@beeper/chat-adapter-matrix', () => ({
   }),
 }));
 vi.mock('./chat-sdk-bridge.js', () => ({
-  createChatSdkBridge: () => ({
+  createChatSdkBridge: ({ adapter }: { adapter: { initialize(chat: unknown): Promise<void> } }) => ({
     setup: async () => {
       calls.push('adapter setup (initRustCrypto)');
+      if (initializeAdapter) await adapter.initialize({ getState: () => ({ get: async () => null }) });
     },
     teardown: async () => {
       calls.push('adapter teardown (client stops)');
@@ -64,6 +84,8 @@ async function loadBridge(): Promise<Bridge> {
 beforeEach(() => {
   calls.length = 0;
   restoreImpl = async () => true;
+  persistImpl = async () => {};
+  initializeAdapter = false;
 });
 
 afterEach(() => {
@@ -115,5 +137,70 @@ describe('matrix crypto store lifecycle', () => {
 
     await vi.advanceTimersByTimeAsync(5 * 60_000);
     expect(calls).toEqual(['persist', 'adapter teardown (client stops)']);
+  });
+
+  describe('key uploads', () => {
+    const UPLOAD = 'request /_matrix/client/v3/keys/upload';
+
+    async function running(): Promise<Bridge> {
+      initializeAdapter = true;
+      const bridge = await loadBridge();
+      await bridge.setup({ onInbound: () => {} });
+      return bridge;
+    }
+
+    it('saves the store before each upload leaves, and only for uploads', async () => {
+      const bridge = await running();
+      expect(calls.slice(0, 4)).toEqual([
+        'restore',
+        'adapter setup (initRustCrypto)',
+        'request /_matrix/client/v3/keys/query',
+        'persist',
+      ]);
+      await new Promise((r) => setTimeout(r)); // the sync-ready persist
+      calls.length = 0;
+
+      let saved!: () => void;
+      persistImpl = () => new Promise((r) => (saved = r));
+      const upload = uploadKeys();
+      await new Promise((r) => setTimeout(r));
+      expect(calls).toEqual(['persist']); // still saving: nothing has left
+      saved();
+      expect(await upload).toBe('response');
+      expect(calls).toEqual(['persist', UPLOAD]);
+
+      persistImpl = async () => {};
+      await bridge.teardown();
+    });
+
+    it('saves once for an upload the SDK repeats, and again for new keys', async () => {
+      const bridge = await running();
+      calls.length = 0;
+      await uploadKeys('keys 1');
+      await uploadKeys('keys 1');
+      await uploadKeys('keys 2');
+      expect(calls.filter((c) => c === 'persist' || c === UPLOAD)).toEqual([
+        'persist',
+        UPLOAD,
+        UPLOAD,
+        'persist',
+        UPLOAD,
+      ]);
+      await bridge.teardown();
+    });
+
+    it('does not upload keys it could not save', async () => {
+      const bridge = await running();
+      persistImpl = async () => {
+        throw new Error('disk full');
+      };
+      await expect(uploadKeys()).rejects.toThrow('disk full');
+      expect(calls).not.toContain(UPLOAD);
+
+      persistImpl = async () => {};
+      await uploadKeys();
+      expect(calls.at(-1)).toBe(UPLOAD);
+      await bridge.teardown();
+    });
   });
 });
