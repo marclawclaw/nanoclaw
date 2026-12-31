@@ -1,0 +1,17 @@
+diff --git a/.claude/skills/verify-nanoclaw/scripts/matrix-users.mjs b/.claude/skills/verify-nanoclaw/scripts/matrix-users.mjs
+index bb702df8..ee913947 100644
+--- a/.claude/skills/verify-nanoclaw/scripts/matrix-users.mjs
++++ b/.claude/skills/verify-nanoclaw/scripts/matrix-users.mjs
+@@ -197,6 +197,12 @@ const verbs = {
+     return { id: event_id, room };
+   },
+ 
++  /** An unencrypted attachment whose link is whatever the sender likes. */
++  async 'send-link'(u, { room, url, fileUrl }) {
++    const { event_id } = await u.client.http.authedRequest('PUT', `/rooms/${encodeURIComponent(room)}/send/m.room.message/l${Date.now()}`, undefined, { msgtype: 'm.image', body: 'x.png', ...(fileUrl ? { file: { v: 'v2', url: fileUrl, key: { kty: 'oct', alg: 'A256CTR', k: 'A'.repeat(43) }, iv: 'A'.repeat(22), hashes: { sha256: 'A'.repeat(43) } } } : { url }) });
++    return { id: event_id, room };
++  },
++
+   /** Save an attachment the user received, decrypting it if needed. */
+   async download(u, { room, event, out }) {
+     const c = u.client.getRoom(room).findEventById(event).getContent();
