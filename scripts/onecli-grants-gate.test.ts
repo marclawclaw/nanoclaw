@@ -43,7 +43,7 @@ function gate(
   if (opts.cli !== null) {
     fs.writeFileSync(
       path.join(cliDir, 'onecli'),
-      `#!/bin/sh\necho "onecli $*" >> "${home}/calls.log"\n[ "$1" = version ] && echo '{"version":"${opts.cli ?? '3.14.1'}"}'\n`,
+      `#!/bin/sh\necho "onecli $* update=$ONECLI_UPDATE skill=$ONECLI_SKILL" >> "${home}/calls.log"\n[ "$1" = version ] && echo '{"version":"${opts.cli ?? '3.14.1'}"}'\n`,
       { mode: 0o755 },
     );
   }
@@ -65,6 +65,8 @@ describe('OneCLI grants gate', () => {
     expect(r.status).toBe(0);
     expect(r.stdout.trim()).toBe(v);
     expect(r.calls).toContain('curl -fsS --max-time 10 http://127.0.0.1:10256/v1/health');
+    // Reading the version must not update the CLI or write its skill into the user's coding agents.
+    expect(r.calls).toContain('onecli version update=off skill=off');
   });
 
   it('finds the onecli CLI in ~/.local/bin, where /add-onecli installs it', () => {
