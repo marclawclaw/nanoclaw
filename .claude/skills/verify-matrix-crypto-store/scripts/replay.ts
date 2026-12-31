@@ -11,6 +11,7 @@ import os from 'os';
 import path from 'path';
 import { pathToFileURL } from 'url';
 
+import { Alice } from './alice.js';
 import { DEVICE, Homeserver, USER } from './homeserver.js';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -37,6 +38,8 @@ interface Message {
   clientStopped?: boolean;
   savedWhileClientRuns?: boolean;
   savedAfterClientStop?: boolean;
+  saved?: boolean;
+  heard?: string;
 }
 
 class Rig {
@@ -44,6 +47,8 @@ class Rig {
   readonly hs = new Homeserver();
   readonly snapshot = path.join(this.dir, 'data/matrix-crypto-store/crypto-idb.sqlite');
   said: Message = {};
+  readonly alice = new Alice(this.hs);
+  private heard: string[] = [];
   private bot?: ChildProcess;
   private webhookPort = 0;
   private logFd = fs.openSync(path.join(this.dir, 'bot.log'), 'a');
@@ -55,6 +60,7 @@ class Rig {
     this.webhookPort = await freePort();
     const adapter = fs.realpathSync(path.join(this.repo, 'node_modules/@beeper/chat-adapter-matrix/package.json'));
     const sdk = createRequire(adapter).resolve('matrix-js-sdk/lib/crypto-api/recovery-key.js');
+    await this.alice.init(createRequire(adapter).resolve('matrix-js-sdk'));
     const { encodeRecoveryKey } = await import(pathToFileURL(sdk).href);
     fs.writeFileSync(
       path.join(this.dir, '.env'),
@@ -77,7 +83,10 @@ class Rig {
       stdio: ['ignore', this.logFd, this.logFd, 'ipc'],
       env: { PATH: process.env.PATH, HOME: this.dir, WEBHOOK_PORT: String(this.webhookPort) },
     });
-    this.bot.on('message', (m: Message) => Object.assign(this.said, m));
+    this.bot.on('message', (m: Message) => {
+      Object.assign(this.said, m);
+      if (m.heard) this.heard.push(m.heard);
+    });
     await until('the bot to finish setup', () => this.said.setupDone === true || this.gone());
     if (this.gone()) throw new Error('the bot died during setup');
   }
@@ -99,6 +108,35 @@ class Rig {
         resolve();
       };
     });
+  }
+
+  /** Can the bot read this message from Alice? Waits long enough for a room key that comes late. */
+  async hears(event: object, text: string): Promise<boolean> {
+    this.hs.toRoom(event);
+    return until('the bot to read it', () => this.heard.some((h) => h.includes(text)), 6000).then(
+      () => true,
+      () => false,
+    );
+  }
+
+  say(text: string): void {
+    this.bot!.send({ say: text });
+  }
+
+  /** Save now, as the timer does every minute, so that a kill has something older to go back to. */
+  async save(): Promise<void> {
+    this.bot!.send('save');
+    await until('the save', () => this.said.saved === true);
+  }
+
+  /** Alice and the bot have each sent a message, and all of it is saved. */
+  async conversation(): Promise<void> {
+    await this.firstRun();
+    if (!(await this.hears(await this.alice.say('hello bot'), 'hello bot'))) throw new Error('the bot heard nothing');
+    this.say('hello alice');
+    await until('Alice to read the reply', () => this.alice.read.some((t) => t.includes('hello alice')));
+    await sleep(300);
+    await this.save();
   }
 
   requestStop(how: 'stop' | 'stop-slowly' = 'stop'): void {
@@ -219,4 +257,38 @@ export const cleanStopWhileUploading = (repo: string) =>
     rig.hs.claim(10);
     await rig.finishStop();
     return rig.restartAndLook();
+  });
+
+/** SIGKILL just after the bot's next message to Alice's device has left. Can it still read her afterwards? */
+export const killAfterSend = (repo: string) =>
+  withRig(repo, 'killAfterSend', async (rig) => {
+    await rig.conversation();
+    if (!(await rig.hears(await rig.alice.say('second'), 'second'))) throw new Error('the bot did not hear Alice');
+    const deliver = rig.hs.onToDevice;
+    const sent = new Promise<void>((resolve) => {
+      rig.hs.onToDevice = async (type, content) => {
+        await deliver(type, content);
+        await rig.kill();
+        resolve();
+      };
+    });
+    rig.say('reply');
+    await sent;
+    rig.hs.onToDevice = deliver;
+    await rig.start();
+    return rig.hears(await rig.alice.say('third'), 'third');
+  });
+
+/** SIGKILL just after a /sync made the homeserver forget a room key. Can the bot read the message it opens? */
+export const killAfterSync = (repo: string) =>
+  withRig(repo, 'killAfterSync', async (rig) => {
+    await rig.conversation();
+    const forgotten = new Promise<void>((resolve) => {
+      rig.hs.onForget = () => void rig.kill().then(resolve);
+    });
+    const message = await rig.alice.say('second');
+    await forgotten;
+    rig.hs.onForget = () => {};
+    await rig.start();
+    return rig.hears(message, 'second');
   });

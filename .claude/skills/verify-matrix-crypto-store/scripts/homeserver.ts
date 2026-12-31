@@ -1,14 +1,19 @@
 /**
- * A homeserver small enough to read: only what the bot's client calls, and
- * the two rules about keys that matter here. As on a real homeserver,
+ * A homeserver small enough to read: only what the bot's client calls, one
+ * encrypted room with Alice (alice.ts), and the rules that matter here. As on a
+ * real homeserver,
  *   - while a one-time key is waiting for a sender, an upload with the same ID
  *     and a different key is refused with "One time key … already exists"
  *     (Synapse: _upload_one_time_keys_for_user in handlers/e2e_keys.py);
  *   - claiming a key hands it to a sender and lowers the count that /sync
- *     reports, which makes the bot generate and upload more.
+ *     reports, which makes the bot generate and upload more;
+ *   - a to-device message, which is how a room key travels, is delivered again
+ *     until the bot syncs with a token from after it, and is then forgotten.
  */
 import http from 'http';
 import type { AddressInfo } from 'net';
+
+import { ALICE, ROOM } from './alice.js';
 
 export const USER = '@bot:localhost';
 export const DEVICE = 'VERIFYBOT';
@@ -22,6 +27,18 @@ export class Homeserver {
   /** Unclaimed key IDs for which the bot now offers a different key: it no longer holds the ones here. */
   lostKeys = new Set<string>();
   baseUrl = '';
+  readonly user = USER;
+  /** The bot's messages to Alice's device and to the room. They have left the bot when these are called. */
+  onToDevice: (type: string, content: object) => void | Promise<void> = () => {};
+  onRoomMessage: (event: object) => void | Promise<void> = () => {};
+  /** Called when the bot confirms to-device messages, which the homeserver then forgets. */
+  onForget: () => void = () => {};
+  private deviceKeys: Record<string, Record<string, unknown>> = {};
+  private aliceKeys: Array<[string, unknown]> = [];
+  private oneTimeKeys = new Map<string, unknown>(); // the bot's, with signatures
+  private mail: Array<{ batch: number; event: object }> = [];
+  private timeline: Array<{ batch: number; event: object }> = [];
+  private events = 0;
   /** Called after an upload is stored, before the bot gets its response. */
   onUpload: (newKeys: number) => void | Promise<void> = () => {};
   private batch = 0;
@@ -43,6 +60,68 @@ export class Homeserver {
   claim(n: number): void {
     for (const id of [...this.keys.keys()].slice(0, n)) this.keys.delete(id);
     this.wake();
+  }
+
+  uploadForAlice(user: string, device: string, body: any): unknown {
+    if (body.device_keys) this.deviceKeys[user] = { [device]: body.device_keys };
+    this.aliceKeys.push(...Object.entries(body.one_time_keys ?? {}));
+    return { one_time_key_counts: { signed_curve25519: this.aliceKeys.length } };
+  }
+
+  queryKeys(): unknown {
+    return { device_keys: { [USER]: {}, ...this.deviceKeys }, failures: {} };
+  }
+
+  claimKeys(body: any): unknown {
+    const claimed: Record<string, unknown> = {};
+    for (const [user, devices] of Object.entries(body.one_time_keys as Record<string, object>)) {
+      let key: [string, unknown] | undefined;
+      if (user === USER) {
+        const id = [...this.keys.keys()][0]!;
+        key = [id, this.oneTimeKeys.get(id)];
+        this.keys.delete(id);
+      } else key = this.aliceKeys.shift();
+      if (key) claimed[user] = { [Object.keys(devices)[0]!]: { [key[0]]: key[1] } };
+    }
+    return { one_time_keys: claimed, failures: {} };
+  }
+
+  toBot(sender: string, type: string, body: any): void {
+    const content = Object.values((body.messages ?? body)[USER] as object)[0];
+    this.mail.push({ batch: this.batch + 1, event: { sender, type, content } });
+    this.wake();
+  }
+
+  roomEvent(sender: string, type: string, content: object): object {
+    const event_id = `$event${++this.events}`;
+    return { event_id, room_id: ROOM, sender, type, content, origin_server_ts: Date.now() };
+  }
+
+  toRoom(event: object): void {
+    this.timeline.push({ batch: this.batch + 1, event });
+    this.wake();
+  }
+
+  private room(): object {
+    const state = (type: string, state_key: string, content: object) => ({
+      event_id: `$${type}${state_key}`,
+      sender: ALICE,
+      origin_server_ts: 1,
+      type,
+      state_key,
+      content,
+    });
+    return {
+      state: {
+        events: [
+          state('m.room.create', '', { creator: ALICE, room_version: '10' }),
+          state('m.room.member', ALICE, { membership: 'join' }),
+          state('m.room.member', USER, { membership: 'join' }),
+          // A new room key for every message, so each one moves the Olm session.
+          state('m.room.encryption', '', { algorithm: 'm.megolm.v1.aes-sha2', rotation_period_msgs: 1 }),
+        ],
+      },
+    };
   }
 
   /** Answer any /sync that is being held open. */
@@ -71,17 +150,42 @@ export class Homeserver {
       else if (!this.accountData.has(p)) return send(404, { errcode: 'M_NOT_FOUND', error: 'not found' });
       return send(200, req.method === 'PUT' ? {} : this.accountData.get(p));
     }
-    if (p === '/keys/query') return send(200, { device_keys: { [USER]: {} }, failures: {} });
+    if (p === '/keys/query') return send(200, this.queryKeys());
+    if (p === '/keys/claim') return send(200, this.claimKeys(body));
+    if (p.startsWith('/sendToDevice/')) {
+      const content = Object.values((body.messages?.[ALICE] ?? {}) as object)[0];
+      if (content) await this.onToDevice(p.split('/')[2]!, content);
+      return send(200, {});
+    }
+    if (p.includes('/send/m.room.')) {
+      const event = this.roomEvent(USER, p.split('/')[4]!, body);
+      await this.onRoomMessage(event);
+      return send(200, { event_id: (event as { event_id: string }).event_id });
+    }
+    if (p.endsWith('/members')) return send(200, { chunk: (this.room() as any).state.events.slice(1, 3) });
+    if (p.endsWith('/joined_members')) return send(200, { joined: { [ALICE]: {}, [USER]: {} } });
+    if (p.endsWith('/state/m.room.encryption') || p.endsWith('/state/m.room.encryption/')) {
+      return send(200, (this.room() as any).state.events[3].content);
+    }
     if (p === '/keys/upload') return this.upload(body, send);
     if (p === '/sync') {
-      if (url.searchParams.has('since') && url.searchParams.get('timeout') !== '0') {
+      const since = Number(url.searchParams.get('since')?.slice(1) ?? -1);
+      const kept = this.mail.filter((m) => m.batch > since);
+      if (kept.length < this.mail.length) this.onForget();
+      this.mail = kept;
+      const news = () => [...this.mail, ...this.timeline].some((m) => m.batch > since);
+      if (!news() && url.searchParams.has('since') && url.searchParams.get('timeout') !== '0') {
         await new Promise<void>((r) => {
           this.waiting.push(r);
           setTimeout(r, 1000);
         });
       }
+      const events = this.timeline.filter((e) => e.batch > since && since >= 0).map((e) => e.event);
+      const room = { ...(since < 0 ? this.room() : {}), timeline: { events, limited: false, prev_batch: 's0' } };
       return send(200, {
         next_batch: `s${++this.batch}`,
+        to_device: { events: this.mail.map((m) => m.event) },
+        ...(since < 0 || events.length > 0 ? { rooms: { join: { [ROOM]: room } } } : {}),
         device_one_time_keys_count: { signed_curve25519: this.keys.size },
         device_unused_fallback_key_types: ['signed_curve25519'],
       });
@@ -92,6 +196,7 @@ export class Homeserver {
   private async upload(body: any, send: (status: number, value: unknown) => void): Promise<void> {
     // Like Synapse: the device keys are stored first, even if the one-time keys are then refused.
     const identity = body.device_keys?.keys?.[`ed25519:${DEVICE}`];
+    if (body.device_keys) this.deviceKeys[USER] = { [DEVICE]: body.device_keys };
     if (identity && !this.identities.includes(identity)) this.identities.push(identity);
     const offered = Object.entries((body.one_time_keys ?? {}) as Record<string, { key: string }>);
     const clashes = offered.filter(([id, { key }]) => (this.keys.get(id) ?? key) !== key).map(([id]) => id);
@@ -104,6 +209,7 @@ export class Homeserver {
     let added = 0;
     for (const [id, { key }] of offered) {
       if (this.keys.has(id)) continue;
+      this.oneTimeKeys.set(id, body.one_time_keys[id]);
       this.keys.set(id, key);
       this.uploads++;
       added++;

@@ -23,11 +23,14 @@ type Facts = Record<
   | 'RestoreBeforeCrypto'
   | 'FailedRestoreStops'
   | 'AtomicWrite'
+  | 'ReadsAtOnce'
   | 'AccountReadFirst'
   | 'OnePersistAtATime'
   | 'FlushBeforeStop'
   | 'FlushAfterStop'
-  | 'SaveBeforeUpload',
+  | 'SaveBeforeUpload'
+  | 'SaveBeforeSend'
+  | 'SaveBeforeSync',
   boolean
 >;
 
@@ -37,7 +40,9 @@ interface Check {
   promises: string[];
   firstStart: boolean;
   mayKill: boolean;
-  /** Set when today's code is known to break this promise. */
+  /** Messages each way in a running conversation. Default 0: only the account and one-time keys. */
+  talk?: number;
+  /** The name of the known finding in SKILL.md, when today's code breaks this promise. */
   finding?: string;
 }
 
@@ -69,7 +74,6 @@ const CHECKS: Check[] = [
     promises: ['PublishedKeysHeld'],
     firstStart: false,
     mayKill: true,
-    finding: 'F1',
   },
   {
     id: 'keys-after-clean-stop',
@@ -77,7 +81,6 @@ const CHECKS: Check[] = [
     promises: ['PublishedKeysHeld'],
     firstStart: false,
     mayKill: false,
-    finding: 'F2',
   },
   {
     id: 'account-after-first-start',
@@ -85,7 +88,14 @@ const CHECKS: Check[] = [
     promises: ['AccountMatchesServer'],
     firstStart: true,
     mayKill: true,
-    finding: 'F3',
+  },
+  {
+    id: 'conversation-after-kill',
+    says: 'After a kill in the middle of a conversation, the bot can still read what people send next.',
+    promises: ['SessionNotBehind', 'RoomKeysHeld'],
+    firstStart: false,
+    mayKill: true,
+    talk: 2,
   },
 ];
 
@@ -103,6 +113,10 @@ const STEPS: Record<string, string> = {
   ReadLastStore: 'persistCryptoStore reads its last store',
   WriteSnapshot: 'persistCryptoStore writes to SQLite',
   InsertRows: 'persistCryptoStore inserts the new rows',
+  EncryptMessage: 'the bot encrypts a message, which steps the Olm session forward in IndexedDB',
+  MessageLeaves: '/sendToDevice: the message reaches the other person',
+  ReceiveRoomKey: 'a room key arrives; the session that carried it steps forward',
+  ConfirmSync: 'the next /sync confirms it, and the homeserver forgets it',
   StopHost: 'SIGTERM: bridge.teardown starts',
   StopClient: 'the Matrix client stops',
   Exit: 'the process exits',
@@ -124,7 +138,14 @@ function tlc(name: string, check: Check, facts: Facts): Promise<Verdict> {
   fs.mkdirSync(path.join(dir, 'tmp'), { recursive: true });
   const spec = 'MatrixCryptoStore';
   fs.copyFileSync(path.join(skill, 'model', `${spec}.tla`), path.join(dir, `${spec}.tla`));
-  const constants = { ...facts, FirstStart: check.firstStart, MayKill: check.mayKill, MaxTokens: 3, MaxStarts: 3 };
+  const constants = {
+    ...facts,
+    FirstStart: check.firstStart,
+    MayKill: check.mayKill,
+    Talk: check.talk ?? 0,
+    MaxTokens: check.talk ? 2 : 3,
+    MaxStarts: 3,
+  };
   fs.writeFileSync(
     path.join(dir, `${spec}.cfg`),
     [
@@ -188,12 +209,14 @@ function reportDrift(): void {
 
 async function watchTheCode(): Promise<Facts> {
   const persist = await probePersist(repo);
-  const [saved, unreadable, clean, kill, during] = await Promise.all([
+  const [saved, unreadable, clean, kill, during, send, sync] = await Promise.all([
     replay.killWhenSaved(repo),
     replay.unreadableSnapshot(repo),
     replay.cleanStop(repo),
     replay.killAfterUpload(repo),
     replay.cleanStopWhileUploading(repo),
+    replay.killAfterSend(repo),
+    replay.killAfterSync(repo),
   ]);
   const facts: Facts = {
     RestoreBeforeCrypto: saved.sameAccount,
@@ -202,6 +225,8 @@ async function watchTheCode(): Promise<Facts> {
     FlushBeforeStop: clean.savedWhileClientRuns === true,
     FlushAfterStop: clean.savedAfterClientStop === true,
     SaveBeforeUpload: kill.sameAccount && kill.lostKeys === 0,
+    SaveBeforeSend: send,
+    SaveBeforeSync: sync,
   };
   console.log('What the real code does (observed):');
   for (const [name, value] of Object.entries(facts)) console.log(`  ${name.padEnd(20)} ${value}`);
@@ -215,50 +240,68 @@ async function watchTheCode(): Promise<Facts> {
   console.log(`  killed with everything saved     ${words(saved)}`);
   console.log(`  stopped cleanly                  ${words(clean)}`);
   console.log(`  killed just after a key upload   ${words(kill)}`);
-  console.log(`  key upload during a clean stop   ${words(during)}\n`);
+  console.log(`  key upload during a clean stop   ${words(during)}`);
+  const reads = (ok: boolean) => (ok ? 'fine' : 'the bot can NOT READ the next message');
+  console.log(`  killed just after a reply        ${reads(send)}`);
+  console.log(`  killed just after a room key     ${reads(sync)}\n`);
   if (saved.sameAccount && saved.lostKeys > 0) {
     throw new Error('the bot lost keys that were saved: the restore is incomplete, which the model has no step for');
   }
   return facts;
 }
 
-/** Break each fact in the model, and check that a promise fails; then check the suggested fix. */
+/** Break each fact in the model, and check that a promise fails. With all of them, every promise must hold. */
 async function runSelfTest(): Promise<boolean> {
   const good: Facts = {
     RestoreBeforeCrypto: true,
     FailedRestoreStops: true,
     AtomicWrite: true,
+    ReadsAtOnce: true,
     AccountReadFirst: true,
     OnePersistAtATime: true,
     FlushBeforeStop: true,
     FlushAfterStop: false,
-    SaveBeforeUpload: false,
+    SaveBeforeUpload: true,
+    SaveBeforeSend: true,
+    SaveBeforeSync: true,
   };
+  const check = (id: string) => CHECKS.find((c) => c.id === id)!;
+  // The facts that are false, and the check that must notice.
+  const breaks: Array<[Array<keyof Facts>, string]> = [
+    [['RestoreBeforeCrypto'], 'running-install'],
+    [['FailedRestoreStops'], 'running-install'],
+    [['AtomicWrite'], 'running-install'],
+    [['ReadsAtOnce', 'AccountReadFirst'], 'running-install'],
+    [['OnePersistAtATime'], 'running-install'],
+    [['FlushBeforeStop', 'SaveBeforeUpload'], 'clean-stop'],
+    [['SaveBeforeUpload'], 'keys-after-kill'],
+    [['SaveBeforeUpload'], 'keys-after-clean-stop'],
+    [['SaveBeforeUpload'], 'account-after-first-start'],
+    [['ReadsAtOnce'], 'conversation-after-kill'],
+    [['SaveBeforeSend'], 'conversation-after-kill'],
+    [['SaveBeforeSync'], 'conversation-after-kill'],
+  ];
   let ok = true;
-  const [, running, cleanStop] = CHECKS;
-  for (const batch of [
-    ['RestoreBeforeCrypto', 'FailedRestoreStops', 'AtomicWrite'],
-    ['AccountReadFirst', 'OnePersistAtATime', 'FlushBeforeStop'],
-  ] as Array<Array<keyof Facts>>) {
+  for (let i = 0; i < breaks.length; i += 3) {
     await Promise.all(
-      batch.map(async (fact) => {
-        const check = fact === 'FlushBeforeStop' ? cleanStop! : running!;
-        const v = await tlc(`without-${fact}`, check, { ...good, [fact]: false });
+      breaks.slice(i, i + 3).map(async ([facts, id]) => {
+        const off = Object.fromEntries(facts.map((f) => [f, false]));
+        const v = await tlc(`${id}-without-${facts.join('-')}`, check(id), { ...good, ...off });
         if (!v.broken) ok = false;
-        console.log(`${v.broken ? 'caught' : 'MISSED'}  without ${fact}: ${v.broken ?? 'nothing fails'}\n${tell(v)}`);
+        const what = `without ${facts.join(' and ')} (${id})`;
+        console.log(`${v.broken ? 'caught' : 'MISSED'}  ${what}: ${v.broken ?? 'nothing fails'}\n${tell(v)}`);
       }),
     );
   }
-  const fixed = { ...good, SaveBeforeUpload: true };
-  const all = ['SavedAccountKept', 'SnapshotWhole', 'AccountMatchesServer', 'PublishedKeysHeld'];
-  await Promise.all(
-    [true, false].map(async (firstStart) => {
-      const v = await tlc(`fixed-${firstStart}`, { ...running!, promises: all, firstStart }, fixed);
-      if (v.broken) ok = false;
-      const start = firstStart ? 'first install' : 'running install';
-      console.log(`${v.broken ? 'FAILS ' : 'holds '}  every promise, if keys were saved before upload (${start})`);
-    }),
-  );
+  for (let i = 0; i < CHECKS.length; i += 3) {
+    await Promise.all(
+      CHECKS.slice(i, i + 3).map(async (c) => {
+        const v = await tlc(`good-${c.id}`, c, good);
+        if (v.broken) ok = false;
+        console.log(`${v.broken ? 'FAILS ' : 'holds '}  ${c.id}, with every fact as it should be`);
+      }),
+    );
+  }
   return ok;
 }
 
