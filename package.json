@@ -90,9 +90,13 @@
     "node": ">=22"
   },
   "pnpm": {
+    "overrides": {
+      "@beeper/chat-adapter-matrix>matrix-js-sdk": "41.9.0"
+    },
     "patchedDependencies": {
       "@beeper/chat-adapter-matrix@0.2.0": "patches/@beeper__chat-adapter-matrix@0.2.0.patch",
-      "@chat-adapter/discord@4.41.1": "patches/@chat-adapter__discord@4.41.1.patch"
+      "@chat-adapter/discord@4.41.1": "patches/@chat-adapter__discord@4.41.1.patch",
+      "matrix-js-sdk@41.9.0": "patches/matrix-js-sdk@41.9.0.patch"
     }
   }
 }

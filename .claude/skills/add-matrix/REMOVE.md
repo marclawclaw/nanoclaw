@@ -28,6 +28,12 @@ And the encrypt-or-refuse guard, the file encryption and their tests:
 rm -f src/channels/matrix-encrypt-or-refuse.ts src/channels/matrix-encrypt-or-refuse.test.ts src/channels/matrix-encrypted-uploads.ts src/channels/matrix-encrypted-uploads.test.ts
 ```
 
+And the timeline cap test:
+
+```bash
+rm -f src/channels/matrix-timeline-cap.test.ts
+```
+
 ## 2. Remove credentials
 
 Remove the Matrix env vars apply set — `MATRIX_BASE_URL`, `MATRIX_USER_ID`, `MATRIX_BOT_USERNAME`, and whichever auth path you chose (`MATRIX_USERNAME` + `MATRIX_PASSWORD`, or `MATRIX_ACCESS_TOKEN`) — from `.env`.
@@ -36,8 +42,10 @@ Remove the Matrix env vars apply set — `MATRIX_BASE_URL`, `MATRIX_USER_ID`, `M
 
 ```bash
 pnpm pkg delete 'pnpm.patchedDependencies[@beeper/chat-adapter-matrix@0.2.0]'
+pnpm pkg delete 'pnpm.patchedDependencies[matrix-js-sdk@41.9.0]'
+pnpm pkg delete 'pnpm.overrides[@beeper/chat-adapter-matrix>matrix-js-sdk]'
 pnpm uninstall @beeper/chat-adapter-matrix fake-indexeddb
-rm -f patches/@beeper__chat-adapter-matrix@0.2.0.patch
+rm -f patches/@beeper__chat-adapter-matrix@0.2.0.patch patches/matrix-js-sdk@41.9.0.patch
 ```
 
 ## 4. Encryption state (optional)
