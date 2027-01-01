@@ -42,6 +42,7 @@ export class Homeserver {
   /** Called after an upload is stored, before the bot gets its response. */
   onUpload: (newKeys: number) => void | Promise<void> = () => {};
   private batch = 0;
+  private filter?: object; // the bot reads it back after a restart
   private accountData = new Map<string, unknown>();
   private waiting: Array<() => void> = [];
   private server = http.createServer((req, res) => void this.handle(req, res));
@@ -144,7 +145,11 @@ export class Homeserver {
     if (url.pathname.endsWith('/versions')) return send(200, { versions: ['v1.1', 'v1.11'], unstable_features: {} });
     if (p === '/account/whoami') return send(200, { user_id: USER, device_id: DEVICE });
     if (p.startsWith('/pushrules')) return send(200, { global: {} });
-    if (p.endsWith('/filter')) return send(200, { filter_id: '1' });
+    if (p.endsWith('/filter')) {
+      this.filter = body;
+      return send(200, { filter_id: '1' });
+    }
+    if (p.endsWith('/filter/1') && this.filter) return send(200, this.filter);
     if (p.includes('/account_data/')) {
       if (req.method === 'PUT') this.accountData.set(p, body);
       else if (!this.accountData.has(p)) return send(404, { errcode: 'M_NOT_FOUND', error: 'not found' });
