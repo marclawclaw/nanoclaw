@@ -28,7 +28,10 @@ vi.mock('@beeper/chat-adapter-matrix', () => ({
     liveSyncReady: true,
     isDM: () => true,
     channelIdFromThreadId: (id: string) => id,
+    initialize: vi.fn(),
     postMessage: vi.fn(),
+    editMessage: vi.fn(),
+    extractAttachments: vi.fn(),
     startTyping: vi.fn(),
     openDM: vi.fn(),
   }),
@@ -38,6 +41,7 @@ vi.mock('./chat-sdk-bridge.js', () => ({
     setup: async (hostConfig: ChannelSetup) => {
       fake.host = hostConfig;
     },
+    teardown: async () => undefined,
   }),
 }));
 

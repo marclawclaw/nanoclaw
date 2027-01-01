@@ -35,6 +35,7 @@ vi.mock('./chat-sdk-bridge.js', () => ({
       await adapter.initialize({ getState: () => state });
       fake.onInbound = hostConfig.onInbound;
     },
+    teardown: async () => undefined,
   }),
 }));
 
@@ -74,6 +75,7 @@ function fakeRoom(room: FakeRoom) {
   let saved = room.savedMembers;
   let loaded: Promise<void> | undefined;
   return {
+    hasEncryptionStateEvent: () => false,
     getJoinedMemberCount: () => room.members.length,
     getJoinedMembers: () => room.members.map((userId) => ({ userId })),
     getMyMembership: () => (known ? (room.membership ?? 'join') : 'leave'),
@@ -103,7 +105,14 @@ async function start(
   const synced = new Map(Object.entries(rooms).map(([id, room]) => [id, fakeRoom(room)]));
   const createRoom = vi.fn(async (_options: Record<string, unknown>) => ({ room_id: OPENED }));
   const storeStartup = vi.fn(async () => undefined);
-  const client = { getRoom: (id: string) => synced.get(id) ?? null, createRoom };
+  const client = {
+    getRoom: (id: string) => synced.get(id) ?? null,
+    createRoom,
+    getCrypto: () => undefined,
+    getStateEvent: async () => {
+      throw Object.assign(new Error('Event not found.'), { errcode: 'M_NOT_FOUND', httpStatus: 404 });
+    },
+  };
   const postMessage = vi.fn(async (_threadId: string, _message: string) => undefined);
   // As in the adapter: a listed room the bot seems to be in, else a new one.
   const openDM = vi.fn(async (user: string) => {
@@ -121,6 +130,8 @@ async function start(
     loadPersistedDMRoomID: async () => null,
     loadDirectAccountData: async () => ({ [ALICE]: direct }),
     postMessage,
+    editMessage: async () => undefined,
+    extractAttachments: () => [],
     startTyping: async () => undefined,
     openDM,
     decodeThreadId,

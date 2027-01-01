@@ -62,6 +62,7 @@ function notFound(): Error {
 
 /** The parts of the real adapter the guard touches, with its thread-ID encoding. */
 class FakeAdapter {
+  initialize = async (): Promise<void> => undefined;
   sent: Array<{ op: string; threadId: string }> = [];
   constructor(public client: unknown) {}
   decodeThreadId(threadId: string): { roomID: string } {
