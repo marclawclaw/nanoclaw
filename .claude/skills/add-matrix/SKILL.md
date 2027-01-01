@@ -24,6 +24,8 @@ Fetch the `channels` branch and copy the Matrix adapter into `src/channels/`
 src/channels/matrix.ts
 src/channels/matrix-late-keys.ts
 src/channels/matrix-late-keys.test.ts
+src/channels/matrix-attachments.ts
+src/channels/matrix-attachments.test.ts
 src/channels/matrix-registration.test.ts
 src/channels/matrix-idb-persist.ts
 src/channels/matrix-idb-persist.test.ts
@@ -94,7 +96,7 @@ pnpm run build
 node --input-type=module -e 'await import("@beeper/chat-adapter-matrix")'
 ```
 ```nc:run effect:test
-pnpm exec vitest run src/channels/matrix-registration.test.ts src/channels/matrix-idb-persist.test.ts src/channels/matrix-crypto-lifecycle.test.ts src/channels/matrix-encrypt-or-refuse.test.ts src/channels/matrix-encrypted-uploads.test.ts src/channels/matrix-late-keys.test.ts
+pnpm exec vitest run src/channels/matrix-registration.test.ts src/channels/matrix-idb-persist.test.ts src/channels/matrix-crypto-lifecycle.test.ts src/channels/matrix-encrypt-or-refuse.test.ts src/channels/matrix-encrypted-uploads.test.ts src/channels/matrix-late-keys.test.ts src/channels/matrix-attachments.test.ts
 ```
 
 `matrix-registration.test.ts` imports the real channel barrel and asserts the
