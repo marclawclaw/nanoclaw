@@ -13,14 +13,14 @@ const expect = (ok, msg) => {
 };
 const agentId = (k) => k.db('SELECT id FROM agent_groups ORDER BY created_at LIMIT 1');
 
-/** Alice's plain DM with her agent, set up on first use. Returns the room. */
+/** Alice's first DM with her agent, set up on first use. Returns the room. */
 async function aliceDm(k) {
   if (!agentId(k)) {
     k.initAgent();
     const { room } = await k.as('alice', 'accept', { from: k.bot, timeout: 30 });
     await k.as('alice', 'wait', { room, from: k.bot, timeout: 60 });
   }
-  const first = (await k.as('alice', 'timeline')).find((e) => e.from === k.bot && e.type === 'm.room.message' && !e.encrypted);
+  const first = (await k.as('alice', 'timeline')).find((e) => e.from === k.bot && e.type === 'm.room.message');
   return first.room;
 }
 
@@ -73,7 +73,7 @@ export const journeys = {
     const room = await aliceDm(k);
     step(`Alice was invited to ${room} and greeted`);
     const { reply } = await exchange(k, 'alice', room, 'marker one', 'echo: marker one');
-    expect(reply.room === room, 'reply went to another room');
+    await expectSealedIn(k, 'alice', room, reply);
     const next = await exchange(k, 'alice', room, '!history', '^history:');
     expect(next.reply.body.includes('marker one'), `the agent forgot the earlier message: ${next.reply.body}`);
     step('second turn still had the first in context');
@@ -194,5 +194,22 @@ export const journeys = {
     step('reply delivered after kill -9');
     const after = await exchange(k, 'alice', room, '!history', '^history:', { send: { mention: k.bot } });
     expect(after.reply.body.includes('survived'), `history lost: ${after.reply.body}`);
+  },
+
+  /** The same for a DM: the first message after a restart is answered in its own room, not in a new one. */
+  async 'restart-dm'(k, step) {
+    await aliceDm(k);
+    const room = await botRoom(k, 'alice', { dm: true, encrypted: true });
+    const before = await exchange(k, 'alice', room, '!say before-restart', 'before-restart');
+    await expectSealedIn(k, 'alice', room, before.reply);
+    // The sync snapshot is saved at most every 30 s. Let one that has the room reach disk.
+    await new Promise((r) => setTimeout(r, 31_000));
+    await exchange(k, 'alice', room, '!say saved', 'saved');
+    for (const text of ['after-restart', 'after-second-restart']) {
+      await k.restartHost();
+      const { reply } = await exchange(k, 'alice', room, `!say ${text}`, text);
+      step(`${text}: reply seen in ${reply.room}, encrypted=${reply.encrypted}`);
+      await expectSealedIn(k, 'alice', room, reply);
+    }
   },
 };
