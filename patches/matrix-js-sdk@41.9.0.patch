@@ -1,0 +1,43 @@
+diff --git a/lib/models/event-timeline-set.js b/lib/models/event-timeline-set.js
+index 19dac9c42219581fbf19441cbda4f26ab1991c00..b0a14a8a6716e739a97453fc19bf4fee2b9ec151 100644
+--- a/lib/models/event-timeline-set.js
++++ b/lib/models/event-timeline-set.js
+@@ -36,6 +36,7 @@ export let DuplicateStrategy = /*#__PURE__*/function (DuplicateStrategy) {
+   DuplicateStrategy["Replace"] = "replace";
+   return DuplicateStrategy;
+ }({});
++const MAX_LIVE_EVENTS = 200;
+ export class EventTimelineSet extends TypedEventEmitter {
+   /**
+    * Construct a set of EventTimeline objects, typically on behalf of a given
+@@ -553,6 +554,7 @@ export class EventTimelineSet extends TypedEventEmitter {
+       liveEvent: !toStartOfTimeline && timeline == this.liveTimeline && !fromCache
+     };
+     this.emit(RoomEvent.Timeline, event, this.room, Boolean(toStartOfTimeline), false, data);
++    if (!toStartOfTimeline && timeline === this.liveTimeline) this.evictOldLiveEvents();
+   }
+ 
+   /**
+@@ -663,6 +665,22 @@ export class EventTimelineSet extends TypedEventEmitter {
+     }
+   }
+ 
++  /**
++   * NanoClaw patch: keep only the newest MAX_LIVE_EVENTS events of the live
++   * timeline, which otherwise grows for as long as the process runs. Evicted
++   * events are forgotten like events that were never loaded. Doesn't use
++   * removeEvent(): that emits RoomEvent.Timeline, which reads as a new event.
++   */
++  evictOldLiveEvents() {
++    const timeline = this.liveTimeline;
++    const excess = timeline.events.length - MAX_LIVE_EVENTS;
++    if (excess <= 0) return;
++    for (const evicted of timeline.events.splice(0, excess)) {
++      this._eventIdToTimeline.delete(evicted.getId());
++    }
++    timeline.baseIndex -= excess;
++  }
++
+   /**
+    * Removes a single event from this room.
+    *
