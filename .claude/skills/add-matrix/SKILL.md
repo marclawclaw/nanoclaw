@@ -37,6 +37,10 @@ src/channels/matrix-encrypted-uploads.test.ts
 src/channels/matrix-timeline-cap.test.ts
 src/channels/matrix-key-upload.ts
 src/channels/matrix-key-upload.test.ts
+src/channels/matrix-dm-rooms.ts
+src/channels/matrix-dm-rooms.test.ts
+src/channels/matrix-room-kind.ts
+src/channels/matrix-room-kind.test.ts
 ```
 
 `matrix-idb-persist.ts` keeps the bot's end-to-end encryption keys across
@@ -110,7 +114,7 @@ pnpm run build
 node --input-type=module -e 'await import("@beeper/chat-adapter-matrix")'
 ```
 ```nc:run effect:test
-pnpm exec vitest run src/channels/matrix-registration.test.ts src/channels/matrix-idb-persist.test.ts src/channels/matrix-crypto-lifecycle.test.ts src/channels/matrix-encrypt-or-refuse.test.ts src/channels/matrix-encrypted-uploads.test.ts src/channels/matrix-late-keys.test.ts src/channels/matrix-attachments.test.ts src/channels/matrix-timeline-cap.test.ts src/channels/matrix-key-upload.test.ts
+pnpm exec vitest run src/channels/matrix-registration.test.ts src/channels/matrix-idb-persist.test.ts src/channels/matrix-crypto-lifecycle.test.ts src/channels/matrix-encrypt-or-refuse.test.ts src/channels/matrix-encrypted-uploads.test.ts src/channels/matrix-late-keys.test.ts src/channels/matrix-attachments.test.ts src/channels/matrix-timeline-cap.test.ts src/channels/matrix-key-upload.test.ts src/channels/matrix-room-kind.test.ts src/channels/matrix-dm-rooms.test.ts
 ```
 
 `matrix-registration.test.ts` imports the real channel barrel and asserts the
@@ -263,5 +267,7 @@ Otherwise, run `/manage-channels` to wire this channel to an agent group.
 **Messages to yourself never arrive.** Matrix cannot DM your own account — the bot must be its own account, separate from yours. If you configured the adapter with your personal credentials, register a dedicated bot account and redo the credential steps.
 
 **After a restart the bot can't decrypt messages, or the log shows `One time key … already exists`.** The crypto store didn't come back. Check the log for `Matrix crypto store restored from disk` at start-up. If it says the snapshot has no Olm account, the device's keys are gone: sign in to the bot account in Element and sign that session out (Settings → Sessions), move `data/matrix-crypto-store/` aside, restart so the bot logs in as a new device, and verify it again.
+
+**The bot treats a two-person room as a DM, or the other way round.** A room is a group when it is registered as one, has more than two members, or has a name. To make it a group, name the room in Element, or run `ncl messaging-groups update --id <id> --is-group 1` and restart the service. To make it a DM, remove its name, and set `--is-group 0` if it is registered as a group.
 
 **Registered but silent.** Run `pnpm exec vitest run src/channels/matrix-registration.test.ts` — red means the barrel import or the `@beeper/chat-adapter-matrix` install drifted, so re-run the Apply steps. If green, restart the service (see Next Steps) and check `logs/nanoclaw.error.log` for login errors.
