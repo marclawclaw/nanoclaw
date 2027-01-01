@@ -23,7 +23,18 @@ Fetch the `channels` branch and copy the Matrix adapter into `src/channels/`
 ```nc:copy from-branch:channels
 src/channels/matrix.ts
 src/channels/matrix-registration.test.ts
+src/channels/matrix-idb-persist.ts
+src/channels/matrix-idb-persist.test.ts
+src/channels/matrix-crypto-lifecycle.test.ts
+src/channels/matrix-encrypt-or-refuse.ts
+src/channels/matrix-encrypt-or-refuse.test.ts
+src/channels/matrix-encrypted-uploads.ts
+src/channels/matrix-encrypted-uploads.test.ts
 ```
+
+`matrix-idb-persist.ts` keeps the bot's end-to-end encryption keys across
+restarts, and `matrix-encrypt-or-refuse.ts` keeps the bot from sending a
+message into an encrypted room in plaintext (see **Encryption state** below).
 
 ### 2. Register the adapter
 
@@ -59,10 +70,13 @@ if node -e 'const p = require("./package.json"); process.exit(p.dependencies?.["
 
 Pinned to an exact version — the supply-chain policy rejects ranges and `latest`.
 The Matrix adapter lives in the `@beeper/` namespace and versions on its own
-track (not the `@chat-adapter/*` family), so it carries its own pin:
+track (not the `@chat-adapter/*` family), so it carries its own pin.
+`fake-indexeddb` gives the adapter's crypto library the IndexedDB store it
+expects, which Node lacks:
 
 ```nc:dep
 @beeper/chat-adapter-matrix@0.2.0
+fake-indexeddb@6.2.8
 ```
 
 ### 5. Verify and build
@@ -78,7 +92,7 @@ pnpm run build
 node --input-type=module -e 'await import("@beeper/chat-adapter-matrix")'
 ```
 ```nc:run effect:test
-pnpm exec vitest run src/channels/matrix-registration.test.ts
+pnpm exec vitest run src/channels/matrix-registration.test.ts src/channels/matrix-idb-persist.test.ts src/channels/matrix-crypto-lifecycle.test.ts src/channels/matrix-encrypt-or-refuse.test.ts src/channels/matrix-encrypted-uploads.test.ts
 ```
 
 `matrix-registration.test.ts` imports the real channel barrel and asserts the
@@ -183,6 +197,25 @@ Option B only — the access token from Element Settings > Help & About, or from
 MATRIX_ACCESS_TOKEN={{access_token}}
 ```
 
+### Encryption state
+
+With `MATRIX_RECOVERY_KEY` set, the bot keeps its encryption keys (its device
+identity, one-time keys, room keys) in
+`data/matrix-crypto-store/crypto-idb.sqlite`. NanoClaw writes it after start-up,
+every minute and on shutdown, and loads it on the next start, so the bot keeps
+its device and can decrypt messages sent while it was down. Back this file up
+with `data/`. Deleting it gives the bot a new device identity: you have to verify
+the new device again, and it can't read room keys sent to the old one.
+
+In an encrypted room the bot sends its messages encrypted or not at all. Before
+each message it asks the homeserver whether the room is encrypted. If it is, and
+the bot can't encrypt for the room's other members (no `MATRIX_RECOVERY_KEY`, the
+room not synced yet, the room key would reach no one else), the send fails and
+delivery retries it. A message that keeps failing is dropped, never sent in
+plaintext. `logs/nanoclaw.error.log` says why: `refusing to send into encrypted room`.
+Files the agent sends there are encrypted before they are uploaded, so the
+homeserver never sees their contents, names or types.
+
 ## Next Steps
 
 If you're in the middle of `/setup`, return to the setup flow now.
@@ -207,5 +240,7 @@ Otherwise, run `/manage-channels` to wire this channel to an agent group.
 **The bot never joins your room.** Auto-join is on by default (`MATRIX_INVITE_AUTOJOIN=true`), but an allowlist (`MATRIX_INVITE_AUTOJOIN_ALLOWLIST`) that doesn't include your user ID makes it ignore your invites. Invite the bot from your own account and watch the service log for the join.
 
 **Messages to yourself never arrive.** Matrix cannot DM your own account — the bot must be its own account, separate from yours. If you configured the adapter with your personal credentials, register a dedicated bot account and redo the credential steps.
+
+**After a restart the bot can't decrypt messages, or the log shows `One time key … already exists`.** The crypto store didn't come back. Check the log for `Matrix crypto store restored from disk` at start-up. If it says the snapshot has no Olm account, the device's keys are gone: sign in to the bot account in Element and sign that session out (Settings → Sessions), move `data/matrix-crypto-store/` aside, restart so the bot logs in as a new device, and verify it again.
 
 **Registered but silent.** Run `pnpm exec vitest run src/channels/matrix-registration.test.ts` — red means the barrel import or the `@beeper/chat-adapter-matrix` install drifted, so re-run the Apply steps. If green, restart the service (see Next Steps) and check `logs/nanoclaw.error.log` for login errors.
