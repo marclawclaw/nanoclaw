@@ -34,6 +34,8 @@ import { createChatSdkBridge } from './chat-sdk-bridge.js';
 import { registerChannelAdapter } from './channel-registry.js';
 import { wrapWithLateRoomKeyHold } from './matrix-late-keys.js';
 import { wrapWithEncryptedAttachments } from './matrix-attachments.js';
+import { createEncryptedDms, DmRooms, learnOwnMembership, type DmClient } from './matrix-dm-rooms.js';
+import { classifyRoom, RegisteredGroupRooms, type ClassifiableClient, type RoomKind } from './matrix-room-kind.js';
 
 /**
  * Assumes a dedicated bot account on a homeserver (the common install).
@@ -65,6 +67,31 @@ const ENV_KEYS = [
 ] as const;
 
 /**
+ * Load the saved sync state before the client starts.
+ *
+ * The adapter's store needs `startup()` to take in what it saved, and the
+ * adapter never calls it. The client still resumes from the saved sync, but the
+ * store starts empty and its next save replaces the saved room state with only
+ * what arrived since. After one more restart the client no longer knows the
+ * rooms' names, members or encryption, and /sync doesn't repeat them.
+ */
+function loadSavedSyncAtStart(adapter: object): void {
+  const internals = adapter as {
+    maybeCreateMatrixStore?: (...args: unknown[]) => Promise<{ startup(): Promise<void> } | undefined>;
+  };
+  if (typeof internals.maybeCreateMatrixStore !== 'function') {
+    log.warn('Matrix: adapter has no maybeCreateMatrixStore; room state can be lost over restarts');
+    return;
+  }
+  const origCreateStore = internals.maybeCreateMatrixStore.bind(adapter);
+  internals.maybeCreateMatrixStore = async (...args) => {
+    const store = await origCreateStore(...args);
+    await store?.startup();
+    return store;
+  };
+}
+
+/**
  * Wrap the Matrix adapter so DM conversations are identified by user handle
  * across the whole system, not by ephemeral room IDs.
  *
@@ -73,20 +100,43 @@ const ENV_KEYS = [
  * the user and the messaging group reference the same stable identifier.
  *
  * Two directions to bridge:
- *   - Outbound: delivery passes "matrix:@user:server" → resolve to room via openDM
+ *   - Outbound: delivery passes "matrix:@user:server" → the room that user last
+ *     wrote in, or openDM for a user who hasn't written yet
  *   - Inbound: adapter emits "matrix:!room:server" → rewrite to user handle
  *     so the router finds the existing messaging group instead of creating
  *     a new one.
  *
- * Both resolutions are cached for the process lifetime.
+ * The room a user last wrote in is kept across restarts (matrix-dm-rooms.ts).
  */
-function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): typeof adapter {
+export function wrapWithDmResolution(
+  adapter: ReturnType<typeof createMatrixAdapter>,
+  groupRooms: RegisteredGroupRooms,
+  dmRooms: DmRooms,
+): typeof adapter {
+  loadSavedSyncAtStart(adapter);
+  const origInitialize = adapter.initialize.bind(adapter);
   const origPostMessage = adapter.postMessage.bind(adapter);
   const origStartTyping = adapter.startTyping.bind(adapter);
   const origChannelIdFromThreadId = adapter.channelIdFromThreadId.bind(adapter);
 
-  // roomId → user handle, used to rewrite inbound channel IDs.
+  // roomId → user handle for rooms nobody has written in yet (dmRooms has the
+  // rest), used to rewrite inbound channel IDs.
   const roomToUserCache = new Map<string, string>();
+
+  // Set when the bot has end-to-end encryption on.
+  let createdDmSynced: ((roomID: string) => Promise<void>) | undefined;
+
+  function roomKind(threadId: string): RoomKind {
+    const { roomID } = adapter.decodeThreadId(threadId);
+    const { client, userID } = adapter as unknown as { client?: ClassifiableClient | null; userID?: string };
+    return classifyRoom({
+      roomID,
+      client,
+      botUserID: userID,
+      isRegisteredGroup: groupRooms.has(origChannelIdFromThreadId(threadId)),
+      knownDmUser: dmRooms.userFor(roomID) ?? roomToUserCache.get(roomID),
+    });
+  }
 
   function isUserHandle(threadId: string): boolean {
     try {
@@ -97,12 +147,47 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
     }
   }
 
+  /** The room the user last wrote in, unless it stopped being their DM or the bot left it. */
+  async function usableLastRoom(userHandle: string): Promise<string | undefined> {
+    const roomID = dmRooms.roomFor(userHandle);
+    if (!roomID) return undefined;
+    const { client, userID } = adapter as unknown as { client?: DmClient | null; userID?: string };
+    await learnOwnMembership(client, roomID, userID);
+    const threadId = adapter.encodeThreadId({ roomID });
+    if (roomKind(threadId).kind !== 'dm') return undefined;
+    const room = client?.getRoom(roomID);
+    return !room || room.getMyMembership() === 'join' ? threadId : undefined;
+  }
+
+  /**
+   * `openDM` skips a room the bot doesn't seem to be in, and then creates one.
+   * Find out about the rooms it will consider before it looks.
+   */
+  async function learnOpenDmCandidates(userHandle: string): Promise<void> {
+    const internals = adapter as unknown as {
+      client?: DmClient | null;
+      userID?: string;
+      loadPersistedDMRoomID?(user: string): Promise<string | null>;
+      loadDirectAccountData?(): Promise<Record<string, string[]>>;
+    };
+    const cached = await internals.loadPersistedDMRoomID?.(userHandle);
+    const direct = (await internals.loadDirectAccountData?.())?.[userHandle] ?? [];
+    for (const roomID of new Set(cached ? [cached, ...direct] : direct)) {
+      await learnOwnMembership(internals.client, roomID, internals.userID);
+    }
+  }
+
   async function resolveThreadId(threadId: string): Promise<string> {
     if (!isUserHandle(threadId)) return threadId;
 
     const userHandle = threadId.startsWith('matrix:') ? threadId.slice('matrix:'.length) : threadId;
+    const lastRoom = await usableLastRoom(userHandle);
+    if (lastRoom) return lastRoom;
+
     log.info('Matrix: resolving DM room for user handle', { userHandle });
+    await learnOpenDmCandidates(userHandle);
     const resolved = await adapter.openDM(userHandle);
+    await createdDmSynced?.(adapter.decodeThreadId(resolved).roomID);
 
     try {
       const { roomID } = adapter.decodeThreadId(resolved);
@@ -121,21 +206,11 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
       const { roomID } = adapter.decodeThreadId(threadId);
       if (!roomID.startsWith('!')) return origChannelIdFromThreadId(threadId);
 
-      const cached = roomToUserCache.get(roomID);
-      if (cached) return `matrix:${cached}`;
+      const room = roomKind(threadId);
+      if (room.kind !== 'dm' || !room.user) return origChannelIdFromThreadId(threadId);
 
-      // Not cached — check if this is a DM by membership count
-      const client = (adapter as any).client;
-      const room = client?.getRoom(roomID);
-      if (!room) return origChannelIdFromThreadId(threadId);
-      if (room.getJoinedMemberCount() > 2) return origChannelIdFromThreadId(threadId);
-
-      const botId = (adapter as any).userID;
-      const otherMember = room.getJoinedMembers().find((m: { userId: string }) => m.userId !== botId);
-      if (!otherMember) return origChannelIdFromThreadId(threadId);
-
-      roomToUserCache.set(roomID, otherMember.userId);
-      return `matrix:${otherMember.userId}`;
+      roomToUserCache.set(roomID, room.user);
+      return `matrix:${room.user}`;
     } catch {
       return origChannelIdFromThreadId(threadId);
     }
@@ -143,20 +218,21 @@ function wrapWithDmResolution(adapter: ReturnType<typeof createMatrixAdapter>): 
 
   // The Chat SDK calls adapter.isDM(threadId) synchronously to decide whether
   // to dispatch to onDirectMessage handlers. The Matrix adapter doesn't expose
-  // this method — it only has an async isDirectRoom(). We add a synchronous
-  // isDM that checks room membership count: 2 members = DM.
+  // this method — it only has an async isDirectRoom().
   (adapter as any).isDM = (threadId: string): boolean => {
     try {
-      const { roomID } = adapter.decodeThreadId(threadId);
-      const client = (adapter as any).client;
-      if (!client) return false;
-      const room = client.getRoom(roomID);
-      if (!room) return false;
-      const members = room.getJoinedMemberCount();
-      return members <= 2;
+      return roomKind(threadId).kind === 'dm';
     } catch {
       return false;
     }
+  };
+
+  // Before the adapter starts syncing, so the first message is classified right.
+  adapter.initialize = async (chat) => {
+    await dmRooms.load(chat.getState());
+    await origInitialize(chat);
+    const { client, e2eeEnabled } = adapter as unknown as { client?: DmClient | null; e2eeEnabled?: boolean };
+    if (client && e2eeEnabled) createdDmSynced = createEncryptedDms(client);
   };
 
   adapter.postMessage = async (
@@ -190,8 +266,14 @@ registerChannelAdapter('matrix', {
       process.env.MATRIX_INVITE_AUTOJOIN = 'true';
     }
 
+    const groupRooms = new RegisteredGroupRooms();
+    const dmRooms = new DmRooms();
     const matrixAdapter = wrapWithLateRoomKeyHold(
-      wrapWithDmResolution(wrapWithEncryptOrRefuse(wrapWithEncryptedAttachments(createMatrixAdapter()))),
+      wrapWithDmResolution(
+        wrapWithEncryptOrRefuse(wrapWithEncryptedAttachments(createMatrixAdapter())),
+        groupRooms,
+        dmRooms,
+      ),
     );
     const bridge = createChatSdkBridge({
       adapter: matrixAdapter,
@@ -219,16 +301,24 @@ registerChannelAdapter('matrix', {
       await restoreCryptoStore(MATRIX_CRYPTO_STORE_PATH);
 
       const origOnInbound = hostConfig.onInbound.bind(hostConfig);
+      await groupRooms.refresh();
       await origSetup({
         ...hostConfig,
-        onInbound: (platformId, threadId, message) => {
+        onInbound: async (platformId, threadId, message) => {
           if (message.content && typeof message.content === 'object') {
             const content = message.content as Record<string, unknown>;
             if (typeof content.senderId === 'string' && !content.senderId.startsWith('matrix:')) {
               content.senderId = `matrix:${content.senderId}`;
             }
           }
-          return origOnInbound(platformId, threadId, message);
+          // Before routing, so the reply to this message already goes there.
+          if (threadId && platformId.startsWith('matrix:@')) {
+            await dmRooms.remember(platformId.slice('matrix:'.length), matrixAdapter.decodeThreadId(threadId).roomID);
+          }
+          await origOnInbound(platformId, threadId, message);
+          // The host may have just registered this room. It must stay a group
+          // even if members leave until only one is left.
+          if (message.isGroup) await groupRooms.refresh();
         },
       });
 
