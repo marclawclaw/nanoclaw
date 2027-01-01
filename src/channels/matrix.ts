@@ -251,6 +251,10 @@ export function wrapWithDmResolution(
   return adapter;
 }
 
+function withChannelPrefix(userId: string): string {
+  return !userId || userId.startsWith('matrix:') ? userId : `matrix:${userId}`;
+}
+
 registerChannelAdapter('matrix', {
   factory: () => {
     const env = readEnvFile([...ENV_KEYS]);
@@ -289,9 +293,9 @@ registerChannelAdapter('matrix', {
     let persistTimer: ReturnType<typeof setInterval> | null = null;
 
     // Matrix user IDs contain ":" (e.g. "@user:matrix.org") which the shared
-    // permissions module interprets as already-prefixed. Wrap onInbound to
-    // ensure senderId always carries the "matrix:" channel prefix so user
-    // records match between init-first-agent and inbound routing.
+    // permissions module interprets as already-prefixed. Wrap onInbound and
+    // onAction so the user ID always carries the "matrix:" channel prefix and
+    // matches the user records init-first-agent and inbound routing create.
     const origSetup = bridge.setup.bind(bridge);
     bridge.setup = async (hostConfig) => {
       // Load the persisted crypto store BEFORE the adapter initialises crypto
@@ -307,8 +311,8 @@ registerChannelAdapter('matrix', {
         onInbound: async (platformId, threadId, message) => {
           if (message.content && typeof message.content === 'object') {
             const content = message.content as Record<string, unknown>;
-            if (typeof content.senderId === 'string' && !content.senderId.startsWith('matrix:')) {
-              content.senderId = `matrix:${content.senderId}`;
+            if (typeof content.senderId === 'string') {
+              content.senderId = withChannelPrefix(content.senderId);
             }
           }
           // Before routing, so the reply to this message already goes there.
@@ -320,6 +324,8 @@ registerChannelAdapter('matrix', {
           // even if members leave until only one is left.
           if (message.isGroup) await groupRooms.refresh();
         },
+        onAction: (questionId, selectedOption, userId, address) =>
+          hostConfig.onAction(questionId, selectedOption, withChannelPrefix(userId), address),
       });
 
       // Crypto is initialised now. Persist right away (a brand-new account is
