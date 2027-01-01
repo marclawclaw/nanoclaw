@@ -31,4 +31,4 @@ Preconditions:
 - An unencrypted room cannot show lost keys. Use an encrypted one.
 - The agent container outlives a killed host and finishes its reply, which the next host delivers. This journey therefore does not test a container restart. `Session adoption skipped` in the log is expected after `--hard`.
 - Several kills in a row trigger NanoClaw's start-up backoff (10 seconds from the third start), which can look like a hang.
-- The logs may fill with `M_TOO_LARGE ... one-time keys ... over the limit of 500`. This comes from `matrix-js-sdk` 41.9.0 with `matrix-sdk-crypto-wasm` 18.9.2, which upload 50 more keys whenever a sync part arrives without a key count. Messages still work; it is not caused by the restart.
+- `M_TOO_LARGE` on `/keys/upload` should not show up in the log. If it repeats, the `matrix-js-sdk` patch that stops needless one-time key uploads (issue #8) is missing.
