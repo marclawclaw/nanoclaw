@@ -30,6 +30,7 @@ import { readEnvFile } from '../env.js';
 import type { ChannelDefaults } from './adapter.js';
 import { persistCryptoStore, restoreCryptoStore } from './matrix-idb-persist.js';
 import { wrapWithEncryptOrRefuse } from './matrix-encrypt-or-refuse.js';
+import { wrapWithKeyUploadLimit } from './matrix-key-upload.js';
 import { createChatSdkBridge } from './chat-sdk-bridge.js';
 import { registerChannelAdapter } from './channel-registry.js';
 import { wrapWithLateRoomKeyHold } from './matrix-late-keys.js';
@@ -191,7 +192,9 @@ registerChannelAdapter('matrix', {
     }
 
     const matrixAdapter = wrapWithLateRoomKeyHold(
-      wrapWithDmResolution(wrapWithEncryptOrRefuse(wrapWithEncryptedAttachments(createMatrixAdapter()))),
+      wrapWithDmResolution(
+        wrapWithEncryptOrRefuse(wrapWithEncryptedAttachments(wrapWithKeyUploadLimit(createMatrixAdapter()))),
+      ),
     );
     const bridge = createChatSdkBridge({
       adapter: matrixAdapter,

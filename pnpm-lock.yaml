@@ -15,7 +15,7 @@ patchedDependencies:
     hash: 21b9919cd6699e1f1d1b8091561b798b98a37aae40a1c266e3bfa1b075dd1706
     path: patches/@chat-adapter__discord@4.41.1.patch
   matrix-js-sdk@41.9.0:
-    hash: ca95a9adf8293f097ce77e84a5c8419aa4cdcd4b0204a753f6d9e0315f90ac4d
+    hash: 376c974463c217e1310f77f84fe0634ea05a6f261486c0f88f962206ed4e38bb
     path: patches/matrix-js-sdk@41.9.0.patch
 
 importers:
@@ -3652,7 +3652,7 @@ snapshots:
       '@chat-adapter/state-redis': 4.41.1(@opentelemetry/api@1.9.1)(zod@4.6.5)
       chat: 4.41.1(zod@4.6.5)
       marked: 15.0.12
-      matrix-js-sdk: 41.9.0(patch_hash=ca95a9adf8293f097ce77e84a5c8419aa4cdcd4b0204a753f6d9e0315f90ac4d)
+      matrix-js-sdk: 41.9.0(patch_hash=376c974463c217e1310f77f84fe0634ea05a6f261486c0f88f962206ed4e38bb)
       node-html-parser: 7.1.0
     transitivePeerDependencies:
       - '@node-rs/xxhash'
@@ -6057,7 +6057,7 @@ snapshots:
 
   matrix-events-sdk@0.0.1: {}
 
-  matrix-js-sdk@41.9.0(patch_hash=ca95a9adf8293f097ce77e84a5c8419aa4cdcd4b0204a753f6d9e0315f90ac4d):
+  matrix-js-sdk@41.9.0(patch_hash=376c974463c217e1310f77f84fe0634ea05a6f261486c0f88f962206ed4e38bb):
     dependencies:
       '@babel/runtime': 8.0.5
       '@matrix-org/matrix-sdk-crypto-wasm': 18.9.0

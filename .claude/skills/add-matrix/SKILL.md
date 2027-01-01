@@ -35,6 +35,8 @@ src/channels/matrix-encrypt-or-refuse.test.ts
 src/channels/matrix-encrypted-uploads.ts
 src/channels/matrix-encrypted-uploads.test.ts
 src/channels/matrix-timeline-cap.test.ts
+src/channels/matrix-key-upload.ts
+src/channels/matrix-key-upload.test.ts
 ```
 
 `matrix-idb-persist.ts` keeps the bot's end-to-end encryption keys across
@@ -55,7 +57,9 @@ import './matrix.js';
 The published adapter references `matrix-js-sdk/lib/...` without `.js`
 extensions, which fails under Node 22 strict ESM resolution. The adapter's
 `matrix-js-sdk` also keeps every event of a room in memory for as long as the
-process runs; its patch keeps the newest 200 per room. Register both committed
+process runs; its patch keeps the newest 200 per room. The same patch stops it
+from uploading 50 more one-time keys after most syncs, until the homeserver
+refuses them (fixed in `matrix-js-sdk` 43). Register both committed
 pnpm patches before installing the package. pnpm reapplies them after every
 install and fails if a pinned package drifts away from its patch:
 
@@ -106,7 +110,7 @@ pnpm run build
 node --input-type=module -e 'await import("@beeper/chat-adapter-matrix")'
 ```
 ```nc:run effect:test
-pnpm exec vitest run src/channels/matrix-registration.test.ts src/channels/matrix-idb-persist.test.ts src/channels/matrix-crypto-lifecycle.test.ts src/channels/matrix-encrypt-or-refuse.test.ts src/channels/matrix-encrypted-uploads.test.ts src/channels/matrix-late-keys.test.ts src/channels/matrix-attachments.test.ts src/channels/matrix-timeline-cap.test.ts
+pnpm exec vitest run src/channels/matrix-registration.test.ts src/channels/matrix-idb-persist.test.ts src/channels/matrix-crypto-lifecycle.test.ts src/channels/matrix-encrypt-or-refuse.test.ts src/channels/matrix-encrypted-uploads.test.ts src/channels/matrix-late-keys.test.ts src/channels/matrix-attachments.test.ts src/channels/matrix-timeline-cap.test.ts src/channels/matrix-key-upload.test.ts
 ```
 
 `matrix-registration.test.ts` imports the real channel barrel and asserts the
@@ -115,6 +119,7 @@ if the barrel fails to evaluate, or if `@beeper/chat-adapter-matrix` isn't
 installed (the import throws) — so it also covers the dependency from step 4.
 `matrix-timeline-cap.test.ts` runs the adapter on its own `matrix-js-sdk` and goes
 red if the timeline patch isn't applied.
+`matrix-key-upload.test.ts` does the same for the one-time key part of the patch.
 
 End-to-end message delivery against a real Matrix homeserver is verified
 manually once the service is running — see Next Steps.
