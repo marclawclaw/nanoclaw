@@ -1,8 +1,8 @@
 {
-  "syncCommit": "2c0d65033e569cda8e5ead585d2f75c187f24b75",
+  "syncCommit": "2cdd04d4e6ba6391d0b52a46c23c319ecf7d6f9a",
   "files": {
     "src/channels/matrix-idb-persist.ts": "e9936cb4eff267fb17012ff38aaa6f2b9711cb1c",
-    "src/channels/matrix.ts": "32b8471fcd4918b33143e6d71d1deac183c45461"
+    "src/channels/matrix.ts": "6b72993a485db4a3e9e3c8ba6ae45080116a9635"
   },
   "packages": {
     "@beeper/chat-adapter-matrix": "0.2.0",

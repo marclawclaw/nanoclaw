@@ -28,7 +28,7 @@ Preconditions:
 
 ## Gotchas
 
-- The DM the bot opens itself is unencrypted. That is the adapter's behaviour, so do not use it to prove encryption.
+- The DM the bot opens itself is encrypted when the bot has encryption on. Before the fix for issue #6 it was not.
 - NanoClaw identifies a DM by the person, not the room. With two DM rooms open, a routing bug sends the reply to the other one, in plaintext.
 - `encrypted-dm-only` connects Bob with `ncl`, so that it does not depend on the owner's cards working. The card itself is still expected.
 - With the default welcome, the scripted greeting is `echo: System instruction: run /welcome ...`. A real model would run the welcome skill.
