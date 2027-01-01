@@ -13,7 +13,7 @@ import './matrix.js';
 Then delete the copied adapter, its helper and their tests:
 
 ```bash
-rm -f src/channels/matrix.ts src/channels/matrix-late-keys.ts src/channels/matrix-late-keys.test.ts src/channels/matrix-registration.test.ts src/channels/matrix-attachments.ts src/channels/matrix-attachments.test.ts src/channels/matrix-dm-rooms.ts src/channels/matrix-dm-rooms.test.ts src/channels/matrix-room-kind.ts src/channels/matrix-room-kind.test.ts src/channels/matrix-approval-user-id.test.ts
+rm -f src/channels/matrix.ts src/channels/matrix-late-keys.ts src/channels/matrix-late-keys.test.ts src/channels/matrix-registration.test.ts src/channels/matrix-attachments.ts src/channels/matrix-attachments.test.ts src/channels/matrix-dm-rooms.ts src/channels/matrix-dm-rooms.test.ts src/channels/matrix-room-kind.ts src/channels/matrix-room-kind.test.ts src/channels/matrix-approval-user-id.test.ts src/channels/matrix-media-token.ts src/channels/matrix-media-token.test.ts
 ```
 
 And the crypto store snapshot module and its tests:

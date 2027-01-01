@@ -36,6 +36,7 @@ import { wrapWithLateRoomKeyHold } from './matrix-late-keys.js';
 import { wrapWithEncryptedAttachments } from './matrix-attachments.js';
 import { createEncryptedDms, DmRooms, learnOwnMembership, type DmClient } from './matrix-dm-rooms.js';
 import { classifyRoom, RegisteredGroupRooms, type ClassifiableClient, type RoomKind } from './matrix-room-kind.js';
+import { wrapWithHomeserverMediaOnly } from './matrix-media-token.js';
 
 /**
  * Assumes a dedicated bot account on a homeserver (the common install).
@@ -329,7 +330,7 @@ registerChannelAdapter('matrix', {
     const dmRooms = new DmRooms();
     const matrixAdapter = wrapWithLateRoomKeyHold(
       wrapWithDmResolution(
-        wrapWithEncryptOrRefuse(wrapWithEncryptedAttachments(createMatrixAdapter())),
+        wrapWithEncryptOrRefuse(wrapWithEncryptedAttachments(wrapWithHomeserverMediaOnly(createMatrixAdapter()))),
         groupRooms,
         dmRooms,
       ),
