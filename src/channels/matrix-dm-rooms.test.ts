@@ -53,34 +53,73 @@ const thread = (roomID: string) => `matrix:${encodeURIComponent(roomID)}`;
 interface FakeRoom {
   members: string[];
   membership?: string;
+  /** What /sync gave the client about the bot itself. Default: its member event. */
+  botMember?: 'synced' | 'unknown';
+  /** The member list the SDK saved earlier, which it uses before asking the server. */
+  savedMembers?: string[];
+  /** The error the server answers a member list request with. */
+  membersError?: unknown;
 }
 
 interface MatrixAdapter {
+  maybeCreateMatrixStore(): Promise<unknown>;
   isDM(threadId: string): boolean;
   channelIdFromThreadId(threadId: string): string;
   postMessage(threadId: string, message: string): Promise<unknown>;
 }
 
+/** Like matrix-js-sdk's Room: 'leave' until the state has the bot's own member event. */
+function fakeRoom(room: FakeRoom) {
+  let known = room.botMember !== 'unknown';
+  let saved = room.savedMembers;
+  let loaded: Promise<void> | undefined;
+  return {
+    getJoinedMemberCount: () => room.members.length,
+    getJoinedMembers: () => room.members.map((userId) => ({ userId })),
+    getMyMembership: () => (known ? (room.membership ?? 'join') : 'leave'),
+    currentState: {
+      getStateEvents: (type: string, key: string) => (type === 'm.room.member' && key === BOT && known ? {} : null),
+    },
+    loadMembersIfNeeded: () =>
+      (loaded ??= (async () => {
+        if (!saved && room.membersError) {
+          loaded = undefined;
+          throw room.membersError;
+        }
+        if ((saved ?? room.members).includes(BOT)) known = true;
+      })()),
+    clearLoadedMembersIfNeeded: async () => {
+      saved = undefined;
+      loaded = undefined;
+    },
+  };
+}
+
 /** Start the channel, as a fresh process would. The central DB carries over. */
-async function start(rooms: Record<string, FakeRoom>) {
+async function start(
+  rooms: Record<string, FakeRoom>,
+  { direct = [], e2ee = false }: { direct?: string[]; e2ee?: boolean } = {},
+) {
+  const synced = new Map(Object.entries(rooms).map(([id, room]) => [id, fakeRoom(room)]));
+  const createRoom = vi.fn(async (_options: Record<string, unknown>) => ({ room_id: OPENED }));
+  const storeStartup = vi.fn(async () => undefined);
+  const client = { getRoom: (id: string) => synced.get(id) ?? null, createRoom };
   const postMessage = vi.fn(async (_threadId: string, _message: string) => undefined);
-  const openDM = vi.fn(async () => thread(OPENED));
+  // As in the adapter: a listed room the bot seems to be in, else a new one.
+  const openDM = vi.fn(async (user: string) => {
+    const usable = direct.find((id) => !synced.has(id) || synced.get(id)!.getMyMembership() === 'join');
+    return thread(usable ?? (await client.createRoom({ invite: [user], is_direct: true })).room_id);
+  });
   const decodeThreadId = (threadId: string) => ({ roomID: decodeURIComponent(threadId.split(':')[1]) });
   fake.adapter = {
-    client: {
-      getRoom: (id: string) => {
-        const room = rooms[id];
-        if (!room) return null;
-        return {
-          getJoinedMemberCount: () => room.members.length,
-          getJoinedMembers: () => room.members.map((userId) => ({ userId })),
-          getMyMembership: () => room.membership ?? 'join',
-        };
-      },
-    },
+    client,
     userID: BOT,
     liveSyncReady: true,
-    initialize: async () => undefined,
+    e2eeEnabled: e2ee,
+    maybeCreateMatrixStore: async () => ({ startup: storeStartup }),
+    initialize: async () => void (await (fake.adapter as MatrixAdapter).maybeCreateMatrixStore()),
+    loadPersistedDMRoomID: async () => null,
+    loadDirectAccountData: async () => ({ [ALICE]: direct }),
     postMessage,
     startTyping: async () => undefined,
     openDM,
@@ -95,6 +134,10 @@ async function start(rooms: Record<string, FakeRoom>) {
   return {
     adapter,
     openDM,
+    createRoom,
+    postMessage,
+    storeStartup,
+    sync: (roomID: string, room: FakeRoom) => synced.set(roomID, fakeRoom(room)),
     receive: (roomID: string) =>
       (fake.onInbound as ChannelSetup['onInbound'])(adapter.channelIdFromThreadId(thread(roomID)), thread(roomID), {
         id: 'm1',
@@ -176,5 +219,67 @@ describe('Matrix DM reply room', () => {
     const matrix = await start({ [WROTE_IN]: { members: [BOT, ALICE, '@bob:example.org'] } });
     await matrix.receive(WROTE_IN);
     expect(await matrix.replyToAlice()).toBe(OPENED);
+  });
+
+  describe('when the client does not know the bot’s own membership', () => {
+    const unknown = (extra: Partial<FakeRoom> = {}): FakeRoom => ({ ...dm(), botMember: 'unknown', ...extra });
+
+    it('still replies in the room the user writes in after a restart', async () => {
+      await (await start({ [WROTE_IN]: dm() })).receive(WROTE_IN);
+      const matrix = await start({ [WROTE_IN]: unknown() });
+      await matrix.receive(WROTE_IN);
+      expect(await matrix.replyToAlice()).toBe(WROTE_IN);
+      expect(matrix.createRoom).not.toHaveBeenCalled();
+    });
+
+    it('asks the server when the saved member list leaves the bot out', async () => {
+      const matrix = await start({ [WROTE_IN]: unknown({ savedMembers: [] }) });
+      await matrix.receive(WROTE_IN);
+      expect(await matrix.replyToAlice()).toBe(WROTE_IN);
+    });
+
+    it('opens a DM when the server says the bot is not in the room', async () => {
+      const matrix = await start({ [WROTE_IN]: unknown({ membersError: { httpStatus: 403 } }) });
+      await matrix.receive(WROTE_IN);
+      expect(await matrix.replyToAlice()).toBe(OPENED);
+    });
+
+    it('fails the send, without a new room, when the server cannot be asked', async () => {
+      const matrix = await start({ [WROTE_IN]: unknown({ membersError: new Error('fetch failed') }) });
+      await matrix.receive(WROTE_IN);
+      await expect(matrix.adapter.postMessage(ALICE_ID, 'hi')).rejects.toThrow('fetch failed');
+      expect(matrix.createRoom).not.toHaveBeenCalled();
+    });
+
+    it('reuses a DM the bot opened earlier', async () => {
+      const matrix = await start({ [MOVED_TO]: unknown() }, { direct: [MOVED_TO] });
+      expect(await matrix.replyToAlice()).toBe(MOVED_TO);
+      expect(matrix.createRoom).not.toHaveBeenCalled();
+    });
+  });
+
+  it('creates a DM encrypted, and sends only once the client knows the room', async () => {
+    const matrix = await start({}, { e2ee: true });
+    const sent = matrix.adapter.postMessage(ALICE_ID, 'hi');
+    await vi.waitFor(() => expect(matrix.createRoom).toHaveBeenCalled());
+    expect(matrix.createRoom.mock.calls[0][0]).toMatchObject({
+      invite: [ALICE],
+      initial_state: [{ type: 'm.room.encryption', content: { algorithm: 'm.megolm.v1.aes-sha2' } }],
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(matrix.postMessage).not.toHaveBeenCalled();
+    matrix.sync(OPENED, dm());
+    await sent;
+    expect(matrix.postMessage).toHaveBeenCalledOnce();
+  });
+
+  it('creates a DM unencrypted when the bot has encryption off', async () => {
+    const matrix = await start({});
+    await matrix.replyToAlice();
+    expect(matrix.createRoom.mock.calls[0][0]).not.toHaveProperty('initial_state');
+  });
+
+  it('loads the saved sync state at start', async () => {
+    expect((await start({})).storeStartup).toHaveBeenCalledOnce();
   });
 });
