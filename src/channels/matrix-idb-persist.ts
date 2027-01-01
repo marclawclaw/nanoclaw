@@ -12,8 +12,9 @@
  * accepts. This module makes it durable:
  *   - restoreCryptoStore() loads a SQLite snapshot into IndexedDB. It must run
  *     before the adapter calls initRustCrypto.
- *   - persistCryptoStore() dumps IndexedDB into the snapshot. matrix.ts calls it
- *     after setup, every minute, and once on teardown.
+ *   - persistCryptoStore() brings the snapshot up to date with IndexedDB and
+ *     writes only what changed. matrix.ts calls it before each request to the
+ *     homeserver, after setup, every minute, and once on teardown.
  *
  * The snapshot is a channel-private file (`<storePath>/crypto-idb.sqlite`), not
  * the central DB: tables `idb_meta(db, version, schema)` and
@@ -81,27 +82,71 @@ function hasOlmAccount(snapshots: DbSnapshot[]): boolean {
   return Boolean(crypto?.records.get(ACCOUNT_STORE)?.some((r) => r.key === ACCOUNT_KEY));
 }
 
-// Persists run one at a time: the periodic timer and the teardown flush must
-// never interleave.
+// Writes to IndexedDB so far, to tell whether anything changed since the last
+// persist. The Olm account is counted apart: every /sync writes it again, newly
+// encrypted, even when nothing happened.
+const writes = { account: 0, other: 0 };
+let watchedPrototype: unknown;
+let lastPersist: { idb: IDBFactoryShim; sqlitePath: string; account: number; other: number } | undefined;
+
+function watchWrites(db: any): void {
+  if (db.objectStoreNames.length === 0) return;
+  const store = db.transaction([db.objectStoreNames[0]], 'readonly').objectStore(db.objectStoreNames[0]);
+  const proto = Object.getPrototypeOf(store);
+  if (proto === watchedPrototype) return;
+  watchedPrototype = proto;
+  // Cursors and indexes can write too. Count them when they could.
+  for (const method of ['put', 'add', 'delete', 'clear', 'openCursor', 'index']) {
+    const original = proto[method];
+    proto[method] = function (...args: unknown[]) {
+      if (this.transaction.mode !== 'readonly') {
+        const isAccount = method === 'put' && this.name === ACCOUNT_STORE && args[1] === ACCOUNT_KEY;
+        writes[isAccount ? 'account' : 'other']++;
+      }
+      return original.apply(this, args);
+    };
+  }
+}
+
+// Persists run one at a time: they must never interleave.
 let persistChain: Promise<void> = Promise.resolve();
 
 /**
- * Dump every IndexedDB database into the snapshot file.
+ * Bring the snapshot file up to date with every IndexedDB database. Returns at
+ * once if nothing was written to IndexedDB since the last persist, or, with
+ * `skipAccountOnly`, if only the Olm account was. An account that changed alone
+ * matters when it has new one-time keys to upload. A used key doesn't change
+ * alone: its session is written too.
  *
- * All records are read first; the old rows are then replaced in ONE SQLite
+ * Each database is read in ONE IndexedDB transaction, so the snapshot never
+ * mixes two moments, such as an Olm session that has moved on without the room
+ * key it carried. The rows that changed are then written in ONE SQLite
  * transaction. A process killed mid-persist (SIGTERM, OOM abort) leaves the
  * previous snapshot intact instead of a partial one without the Olm account.
  * A store that has no Olm account never overwrites the snapshot.
  */
-export function persistCryptoStore(storePath: string): Promise<void> {
-  const run = persistChain.then(() => persistCryptoStoreNow(storePath));
+export function persistCryptoStore(storePath: string, opts: { skipAccountOnly?: boolean } = {}): Promise<void> {
+  const run = persistChain.then(() => persistCryptoStoreNow(storePath, opts.skipAccountOnly ?? false));
   persistChain = run.catch(() => {});
   return run;
 }
 
-async function persistCryptoStoreNow(storePath: string): Promise<void> {
+async function persistCryptoStoreNow(storePath: string, skipAccountOnly: boolean): Promise<void> {
   const idb = indexedDBFactory();
   if (!idb || typeof idb.databases !== 'function') return;
+
+  const sqlitePath = path.join(storePath, CRYPTO_SNAPSHOT_FILE);
+  // Taken before reading: a write counted later may not be in what we read.
+  const current = { idb, sqlitePath, ...writes };
+  if (
+    lastPersist?.idb === idb &&
+    lastPersist.sqlitePath === sqlitePath &&
+    lastPersist.other === writes.other &&
+    (skipAccountOnly || lastPersist.account === writes.account) &&
+    fs.existsSync(sqlitePath)
+  ) {
+    return;
+  }
 
   const databases = await idb.databases();
   if (databases.length === 0) return;
@@ -110,12 +155,13 @@ async function persistCryptoStoreNow(storePath: string): Promise<void> {
   for (const dbInfo of databases) {
     if (!dbInfo.name) continue;
     const db = await openIDB(idb, dbInfo.name, dbInfo.version);
+    watchWrites(db);
     try {
       const schemas = captureSchemas(db);
-      const records = new Map<string, Array<{ key: string; value: string }>>();
-      for (const schema of schemas) {
-        records.set(schema.name, await readAllRecords(db, schema.name));
-      }
+      const records = await readAllRecords(
+        db,
+        schemas.map((schema) => schema.name),
+      );
       snapshots.push({ name: dbInfo.name, version: dbInfo.version ?? 1, schemas, records });
     } finally {
       db.close();
@@ -129,7 +175,6 @@ async function persistCryptoStoreNow(storePath: string): Promise<void> {
 
   // The snapshot holds the bot's E2EE keys: owner-only, like .env.
   fs.mkdirSync(storePath, { recursive: true, mode: 0o700 });
-  const sqlitePath = path.join(storePath, CRYPTO_SNAPSHOT_FILE);
   const sqlDb = new Database(sqlitePath);
   try {
     fs.chmodSync(sqlitePath, 0o600);
@@ -151,18 +196,33 @@ async function persistCryptoStoreNow(storePath: string): Promise<void> {
       )
     `);
 
-    const insertMeta = sqlDb.prepare('INSERT OR REPLACE INTO idb_meta (db, version, schema) VALUES (?, ?, ?)');
-    const insertData = sqlDb.prepare('INSERT OR REPLACE INTO idb_data (db, store, key, value) VALUES (?, ?, ?, ?)');
-    const clearData = sqlDb.prepare('DELETE FROM idb_data WHERE db = ?');
+    // The WHERE clauses matter: SQLite writes nothing for a row that is the same.
+    const putMeta = sqlDb.prepare(`
+      INSERT INTO idb_meta (db, version, schema) VALUES (?, ?, ?)
+      ON CONFLICT DO UPDATE SET version = excluded.version, schema = excluded.schema
+      WHERE version <> excluded.version OR schema <> excluded.schema
+    `);
+    const putData = sqlDb.prepare(`
+      INSERT INTO idb_data (db, store, key, value) VALUES (?, ?, ?, ?)
+      ON CONFLICT DO UPDATE SET value = excluded.value WHERE value <> excluded.value
+    `);
+    const listKeys = sqlDb.prepare('SELECT key FROM idb_data WHERE db = ? AND store = ?').pluck();
+    const listStores = sqlDb.prepare('SELECT DISTINCT store FROM idb_data WHERE db = ?').pluck();
+    const deleteData = sqlDb.prepare('DELETE FROM idb_data WHERE db = ? AND store = ? AND key = ?');
 
-    // Synchronous from here on: no await between the DELETE and the last INSERT.
+    // Synchronous from here on: no await between the first write and the last.
     sqlDb.transaction(() => {
       for (const snap of snapshots) {
-        clearData.run(snap.name);
-        insertMeta.run(snap.name, snap.version, JSON.stringify(snap.schemas));
+        putMeta.run(snap.name, snap.version, JSON.stringify(snap.schemas));
+        for (const storeName of listStores.all(snap.name) as string[]) {
+          const live = new Set(snap.records.get(storeName)?.map((r) => r.key));
+          for (const key of listKeys.all(snap.name, storeName) as string[]) {
+            if (!live.has(key)) deleteData.run(snap.name, storeName, key);
+          }
+        }
         for (const [storeName, records] of snap.records) {
           for (const { key, value } of records) {
-            insertData.run(snap.name, storeName, key, value);
+            putData.run(snap.name, storeName, key, value);
           }
         }
       }
@@ -170,6 +230,7 @@ async function persistCryptoStoreNow(storePath: string): Promise<void> {
   } finally {
     sqlDb.close();
   }
+  lastPersist = current;
   log.debug('Matrix crypto store persisted to disk', { sqlitePath, databases: snapshots.length });
 }
 
@@ -306,20 +367,25 @@ function openIDB(idb: IDBFactoryShim, name: string, version?: number): Promise<a
   });
 }
 
-function readAllRecords(db: any, storeName: string): Promise<Array<{ key: string; value: string }>> {
+/** Read every record of the given stores in one transaction. */
+function readAllRecords(db: any, storeNames: string[]): Promise<Map<string, Array<{ key: string; value: string }>>> {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readonly');
-    const store = tx.objectStore(storeName);
-    const results: Array<{ key: string; value: string }> = [];
-    const req = store.openCursor();
-    req.onsuccess = () => {
-      const cursor = req.result;
-      if (cursor) {
-        results.push({ key: String(cursor.key), value: JSON.stringify(cursor.value) });
-        cursor.continue();
-      }
-    };
-    tx.oncomplete = () => resolve(results);
+    const records = new Map<string, Array<{ key: string; value: string }>>();
+    if (storeNames.length === 0) return resolve(records);
+    const tx = db.transaction(storeNames, 'readonly');
+    for (const storeName of storeNames) {
+      const results: Array<{ key: string; value: string }> = [];
+      records.set(storeName, results);
+      const req = tx.objectStore(storeName).openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (cursor) {
+          results.push({ key: String(cursor.key), value: JSON.stringify(cursor.value) });
+          cursor.continue();
+        }
+      };
+    }
+    tx.oncomplete = () => resolve(records);
     tx.onerror = () => reject(tx.error);
   });
 }
