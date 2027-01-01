@@ -28,6 +28,12 @@ And the timeline cap test:
 rm -f src/channels/matrix-timeline-cap.test.ts
 ```
 
+And the one-time key upload module and its test:
+
+```bash
+rm -f src/channels/matrix-key-upload.ts src/channels/matrix-key-upload.test.ts
+```
+
 ## 2. Remove credentials
 
 Remove the Matrix env vars apply set — `MATRIX_BASE_URL`, `MATRIX_USER_ID`, `MATRIX_BOT_USERNAME`, and whichever auth path you chose (`MATRIX_USERNAME` + `MATRIX_PASSWORD`, or `MATRIX_ACCESS_TOKEN`) — from `.env`.

@@ -41,3 +41,28 @@ index 19dac9c42219581fbf19441cbda4f26ab1991c00..b0a14a8a6716e739a97453fc19bf4fee
    /**
     * Removes a single event from this room.
     *
+diff --git a/lib/rust-crypto/rust-crypto.js b/lib/rust-crypto/rust-crypto.js
+index f027b36e1201f43dc283ee53c8913156b09bca76..aec89c96211f8e69767407ba8b5f2b1d579f9526 100644
+--- a/lib/rust-crypto/rust-crypto.js
++++ b/lib/rust-crypto/rust-crypto.js
+@@ -1365,11 +1365,18 @@ export class RustCrypto extends TypedEventEmitter {
+    */
+   async receiveSyncChanges({
+     events,
+-    oneTimeKeysCounts = new Map(),
++    oneTimeKeysCounts,
+     unusedFallbackKeys,
+     devices = new RustSdkCryptoJs.DeviceLists()
+   }) {
+-    return await this.olmMachine.receiveSyncChanges(events ? JSON.stringify(events) : "[]", devices, oneTimeKeysCounts, unusedFallbackKeys);
++    // NanoClaw patch: since matrix-sdk-crypto-wasm 18.5, receiveSyncChanges reads a missing key count as
++    // "the server has none" and makes 50 more one-time keys. Only the Msc4186 variant reads it as unknown.
++    // matrix-js-sdk 43 fixes this itself (#5503).
++    const eventsJson = events ? JSON.stringify(events) : "[]";
++    if (!oneTimeKeysCounts) {
++      return await this.olmMachine.receiveSyncChangesMsc4186(eventsJson, devices, new Map(), unusedFallbackKeys);
++    }
++    return await this.olmMachine.receiveSyncChanges(eventsJson, devices, oneTimeKeysCounts, unusedFallbackKeys);
+   }
+ 
+   /** called by the sync loop to preprocess incoming to-device messages
